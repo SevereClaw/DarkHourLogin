@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -28,6 +29,8 @@ const (
 	cmdExit       = 5
 	cmdSound      = 6
 	cmdCPU        = 7
+	cmdCheckUpd   = 8
+	cmdAutoUpd    = 9
 	frameInterval = time.Second / 60
 )
 
@@ -264,6 +267,9 @@ func (a *App) finish() {
 	}
 	a.st, a.scene, a.onDone = stIdle, nil, nil
 	a.be.Hide()
+	if upd.pending {
+		a.tryApplyUpdate()
+	}
 }
 
 func (a *App) skip() {
@@ -374,6 +380,14 @@ func (a *App) showMenu() {
 	}
 	add(cpu, cmdCPU, "Режим совместимости (без видеокарты)")
 	add(MF_SEPARATOR, 0, "")
+	add(MF_STRING|0x1 /*MF_GRAYED*/, 0, "Версия "+version)
+	add(MF_STRING, cmdCheckUpd, "Проверить обновления")
+	au := uintptr(MF_STRING)
+	if autoUpdateEnabled() {
+		au |= MF_CHECKED
+	}
+	add(au, cmdAutoUpd, "Автообновление")
+	add(MF_SEPARATOR, 0, "")
 	add(MF_STRING, cmdExit, "Выход")
 	var pt POINT
 	call(pGetCursorPos, uintptr(unsafe.Pointer(&pt)))
@@ -389,6 +403,16 @@ func (a *App) showMenu() {
 		a.saveWallpaper()
 	case cmdAutostart:
 		setAutostart(!autostartEnabled())
+	case cmdCheckUpd:
+		upd.manual = true
+		go checkUpdate(a.hwnd)
+	case cmdAutoUpd:
+		if autoUpdateEnabled() {
+			regSetString(cfgKey, "NoAutoUpdate", "1")
+		} else {
+			regDelete(cfgKey, "NoAutoUpdate")
+			go checkUpdate(a.hwnd)
+		}
 	case cmdSound:
 		if regHas(cfgKey, "Muted") {
 			regDelete(cfgKey, "Muted")
@@ -523,6 +547,9 @@ func mainProc(hwnd, msg, wp, lp uintptr) uintptr {
 	case wmDemo:
 		app.playLogin()
 		return 0
+	case wmUpdate:
+		app.onUpdateMsg(wp == 1)
+		return 0
 	case WM_DESTROY:
 		call(pShellNotifyIconW, NIM_DELETE, uintptr(unsafe.Pointer(&app.nid)))
 		call(pPostQuitMessage, 0)
@@ -559,11 +586,13 @@ func registerClass(name string, proc uintptr) {
 }
 
 func main() {
-	boot := false
+	updatedTo := ""
 	for _, a := range os.Args[1:] {
+		if strings.HasPrefix(a, "--updated=") {
+			updatedTo = strings.TrimPrefix(a, "--updated=")
+		}
 		switch a {
 		case "--boot":
-			boot = true
 		case "--uninstall":
 			setAutostart(false)
 			regDelete(cfgKey, "Configured")
@@ -572,7 +601,11 @@ func main() {
 		}
 	}
 
-	_, _, err := pCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(u16("Local\\DarkHourLogin_Mutex"))))
+	if updatedTo != "" {
+		time.Sleep(1500 * time.Millisecond) // let the old instance release hotkey and tray
+	}
+	mh, _, err := pCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(u16("Local\\DarkHourLogin_Mutex"))))
+	mutexHandle = mh
 	if err == syscall.Errno(183) { // ERROR_ALREADY_EXISTS
 		if h := call(pFindWindowW, uintptr(unsafe.Pointer(u16(mainClass))), 0); h != 0 {
 			call(pPostMessageW, h, wmDemo, 0, 0)
@@ -619,9 +652,14 @@ func main() {
 		setAutostart(true) // refresh path if the exe was moved
 	}
 
-	// on Windows sign-in (autostart) and on manual launch: play the entry
-	app.playLogin()
-	_ = boot
+	go cleanupOldExe()
+	startUpdateLoop(app.hwnd)
+	if updatedTo != "" {
+		app.balloon("DarkHour Login", "Обновлено до "+updatedTo)
+	} else {
+		// on Windows sign-in (autostart) and on manual launch: play the entry
+		app.playLogin()
+	}
 
 	var msg MSG
 	for {

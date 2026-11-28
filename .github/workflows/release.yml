@@ -26,7 +26,8 @@ jobs:
 
       - name: Build Windows exe
         run: |
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o DarkHourLogin.exe .
+          TAG="v1.0.${{ github.run_number }}"
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w -X main.version=$TAG" -o DarkHourLogin.exe .
           zip -9 DarkHourLogin.zip DarkHourLogin.exe README.md
 
       - name: Publish release
