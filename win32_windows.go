@@ -44,6 +44,7 @@ var (
 	pFindWindowW               = user32.NewProc("FindWindowW")
 	pRegisterWindowMessageW    = user32.NewProc("RegisterWindowMessageW")
 	pCreateIconIndirect        = user32.NewProc("CreateIconIndirect")
+	pDestroyWindow             = user32.NewProc("DestroyWindow")
 
 	pCreateCompatibleDC    = gdi32.NewProc("CreateCompatibleDC")
 	pCreateDIBSection      = gdi32.NewProc("CreateDIBSection")
@@ -73,6 +74,7 @@ var (
 	pRegCloseKey      = advapi32.NewProc("RegCloseKey")
 
 	pTimeBeginPeriod = winmm.NewProc("timeBeginPeriod")
+	pPlaySoundW      = winmm.NewProc("PlaySoundW")
 )
 
 const (

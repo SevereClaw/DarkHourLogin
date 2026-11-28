@@ -89,10 +89,15 @@ func fakeDesktop(w, h int) []uint32 {
 func save(c *Canvas, desk []uint32, path string) {
 	img := image.NewRGBA(image.Rect(0, 0, c.W, c.H))
 	for i, p := range c.Pix {
-		q := over(desk[i], p)
-		img.Pix[i*4] = uint8(q >> 16)
-		img.Pix[i*4+1] = uint8(q >> 8)
-		img.Pix[i*4+2] = uint8(q)
+		d := desk[i]
+		k := 255 - p>>24
+		ch := func(sh uint) uint8 {
+			v := p>>sh&255 + (d>>sh&255)*k/255
+			return uint8(min(v, 255))
+		}
+		img.Pix[i*4] = ch(16)
+		img.Pix[i*4+1] = ch(8)
+		img.Pix[i*4+2] = ch(0)
 		img.Pix[i*4+3] = 255
 	}
 	f, _ := os.Create(path)
@@ -110,39 +115,49 @@ func main() {
 	os.MkdirAll(dir, 0o755)
 	tr := &pilText{cache: map[string]*Mask{}}
 	now := time.Now()
-	if v := os.Getenv("PREVIEW_TIME"); v != "" {
-		now, _ = time.Parse(time.RFC3339, v)
-	}
 	info := Info{Now: now, User: "Makoto", Layout: Rect{0, 0, float64(w), float64(h)}}
 	desk := fakeDesktop(w, h)
 	out := NewCanvas(w, h)
+	r := NewSoftRenderer(out)
 	n := 0
 	fps := 30.0
-	lock := NewLockScene(w, h, info, tr)
+	var total time.Duration
+	lock := NewLockScene(r, tr, info)
 	for t := 0.0; ; t += 1 / fps {
 		st := time.Now()
-		done := lock.Render(out, t)
-		if n == 0 {
-			fmt.Println("lock frame ms", time.Since(st).Milliseconds())
-		}
+		done := lock.Render(t)
+		total += time.Since(st)
 		save(out, desk, filepath.Join(dir, fmt.Sprintf("f%04d.png", n)))
 		n++
 		if done {
 			break
 		}
 	}
-	login := NewLoginScene(w, h, info, tr)
+	lockFrames := n
+	lock.Release()
+	login := NewLoginScene(r, tr, info)
 	for t := 0.0; ; t += 1 / fps {
 		st := time.Now()
-		done := login.Render(out, t)
-		if t > loginShatterAt+0.3 && t < loginShatterAt+0.3+1/fps {
-			fmt.Println("shatter frame ms", time.Since(st).Milliseconds())
-		}
+		done := login.Render(t)
+		total += time.Since(st)
 		save(out, desk, filepath.Join(dir, fmt.Sprintf("f%04d.png", n)))
 		n++
 		if done || t > 6 {
 			break
 		}
 	}
-	fmt.Println("frames", n)
+	for i := 0; i < 15; i++ { // a bit of desktop at the end
+		r.Clear()
+		save(out, desk, filepath.Join(dir, fmt.Sprintf("f%04d.png", n)))
+		n++
+	}
+	fmt.Println("frames", n, "avg soft ms", total.Milliseconds()/int64(n))
+	// soundtrack aligned with frames
+	lt, gt := lockTrack(), loginTrack()
+	mix := newTrack(float64(n)/fps + 1)
+	mix.add(0, lt, 1)
+	mix.add(float64(lockFrames)/fps, gt, 1)
+	os.WriteFile(filepath.Join(dir, "audio.wav"), wav(mix, 0.85), 0o644)
+	os.WriteFile(filepath.Join(dir, "lock.wav"), wav(lt, 0.85), 0o644)
+	os.WriteFile(filepath.Join(dir, "login.wav"), wav(gt, 0.85), 0o644)
 }

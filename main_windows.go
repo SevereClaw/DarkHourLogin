@@ -26,6 +26,8 @@ const (
 	cmdWallpaper  = 3
 	cmdAutostart  = 4
 	cmdExit       = 5
+	cmdSound      = 6
+	cmdCPU        = 7
 	frameInterval = time.Second / 60
 )
 
@@ -39,63 +41,86 @@ const (
 	stHold // opaque cover shown while Windows is locked
 )
 
-// ---------- overlay window ----------
+// ---------- backends ----------
 
-type Overlay struct {
-	hwnd       uintptr
-	x, y, w, h int
-	memDC, bmp uintptr
-	oldBmp     uintptr
-	canvas     *Canvas
-	visible    bool
+type Backend interface {
+	Renderer
+	Prepare() bool
+	Origin() (int, int)
+	Present()
+	Show()
+	Hide()
+	Throttle() bool
 }
 
-func (o *Overlay) ensure() {
-	x := int(int32(call(pGetSystemMetrics, 76)))
-	y := int(int32(call(pGetSystemMetrics, 77)))
-	w := int(call(pGetSystemMetrics, 78))
-	h := int(call(pGetSystemMetrics, 79))
+func virtualScreen() (x, y, w, h int) {
+	x = int(int32(call(pGetSystemMetrics, 76)))
+	y = int(int32(call(pGetSystemMetrics, 77)))
+	w = int(call(pGetSystemMetrics, 78))
+	h = int(call(pGetSystemMetrics, 79))
 	if w <= 0 || h <= 0 {
 		x, y = 0, 0
 		w, h = int(call(pGetSystemMetrics, 0)), int(call(pGetSystemMetrics, 1))
 	}
-	if o.canvas != nil && w == o.w && h == o.h {
-		o.x, o.y = x, y
-		return
+	return
+}
+
+// SoftBackend: CPU renderer into a per-pixel-alpha layered window (fallback).
+type SoftBackend struct {
+	hwnd       uintptr
+	x, y, w, h int
+	memDC, bmp uintptr
+	oldBmp     uintptr
+	r          *SoftRenderer
+	visible    bool
+}
+
+func (o *SoftBackend) Prepare() bool {
+	x, y, w, h := virtualScreen()
+	o.x, o.y = x, y
+	if o.r != nil && w == o.w && h == o.h {
+		return true
 	}
 	o.free()
-	o.x, o.y, o.w, o.h = x, y, w, h
+	o.w, o.h = w, h
 	screen := call(pGetDC, 0)
 	o.memDC = call(pCreateCompatibleDC, screen)
 	call(pReleaseDC, 0, screen)
 	bmp, pix := newDIB(o.memDC, w, h)
 	if bmp == 0 {
-		// out of memory for a full virtual screen; fall back to primary monitor
 		o.x, o.y = 0, 0
 		o.w, o.h = int(call(pGetSystemMetrics, 0)), int(call(pGetSystemMetrics, 1))
 		bmp, pix = newDIB(o.memDC, o.w, o.h)
+		if bmp == 0 {
+			return false
+		}
 	}
 	o.bmp = bmp
 	o.oldBmp = call(pSelectObject, o.memDC, bmp)
-	o.canvas = &Canvas{W: o.w, H: o.h, Pix: pix}
+	o.r = NewSoftRenderer(&Canvas{W: o.w, H: o.h, Pix: pix})
+	return true
 }
 
-func (o *Overlay) free() {
+func (o *SoftBackend) free() {
 	if o.memDC != 0 {
 		call(pSelectObject, o.memDC, o.oldBmp)
 		call(pDeleteObject, o.bmp)
 		call(pDeleteDC, o.memDC)
 	}
-	o.memDC, o.bmp, o.canvas = 0, 0, nil
+	o.memDC, o.bmp, o.r = 0, 0, nil
 }
 
-func (o *Overlay) layout() Rect {
-	pw, ph := float64(call(pGetSystemMetrics, 0)), float64(call(pGetSystemMetrics, 1))
-	return Rect{float64(-o.x), float64(-o.y), pw, ph}
-}
+func (o *SoftBackend) Origin() (int, int)         { return o.x, o.y }
+func (o *SoftBackend) Size() (int, int)           { return o.w, o.h }
+func (o *SoftBackend) Clear()                     { o.r.Clear() }
+func (o *SoftBackend) Draw(t Texture, v []Vertex) { o.r.Draw(t, v) }
+func (o *SoftBackend) Upload(c *Canvas) Texture   { return o.r.Upload(c) }
+func (o *SoftBackend) Release(t Texture)          {}
+func (o *SoftBackend) CopyScreen() Texture        { return o.r.CopyScreen() }
+func (o *SoftBackend) Throttle() bool             { return true }
 
-func (o *Overlay) present() {
-	if o.canvas == nil {
+func (o *SoftBackend) Present() {
+	if o.r == nil {
 		return
 	}
 	screen := call(pGetDC, 0)
@@ -108,16 +133,18 @@ func (o *Overlay) present() {
 	call(pReleaseDC, 0, screen)
 }
 
-func (o *Overlay) show() {
-	call(pSetWindowPos, o.hwnd, HWND_TOPMOST, uintptr(o.x), uintptr(o.y), uintptr(o.w), uintptr(o.h), SWP_SHOWWINDOW)
-	call(pSetForegroundWindow, o.hwnd)
-	o.visible = true
+func (o *SoftBackend) Show() {
+	if !o.visible {
+		call(pSetWindowPos, o.hwnd, HWND_TOPMOST, uintptr(o.x), uintptr(o.y), uintptr(o.w), uintptr(o.h), SWP_SHOWWINDOW)
+		call(pSetForegroundWindow, o.hwnd)
+		o.visible = true
+	}
 }
 
-func (o *Overlay) hide() {
+func (o *SoftBackend) Hide() {
 	call(pShowWindow, o.hwnd, SW_HIDE)
 	o.visible = false
-	o.free() // release ~W*H*4 bytes while idle
+	o.free()
 }
 
 // ---------- app ----------
@@ -125,7 +152,9 @@ func (o *Overlay) hide() {
 type App struct {
 	inst       uintptr
 	hwnd       uintptr
-	ov         Overlay
+	be         Backend
+	gl         *GLBackend
+	soft       *SoftBackend
 	tr         *gdiText
 	st         state
 	scene      Scene
@@ -135,65 +164,112 @@ type App struct {
 	holdSince  time.Time
 	nid        NOTIFYICONDATAW
 	taskbarMsg uint32
+	sndLock    []byte
+	sndLogin   []byte
 }
 
 var app App
 
-func (a *App) info() Info {
-	user := os.Getenv("USERNAME")
-	return Info{Now: time.Now(), User: user, Layout: a.ov.layout()}
+func (a *App) pickBackend() {
+	if a.be != nil {
+		a.be.Hide()
+	}
+	a.be = a.soft
+	if !regHas(cfgKey, "ForceCPU") {
+		if a.gl == nil {
+			a.gl, _ = NewGLBackend(a.inst)
+		}
+		if a.gl != nil {
+			a.be = a.gl
+		}
+	}
 }
 
-func (a *App) begin(sc Scene, onDone func()) {
-	a.scene, a.onDone, a.st, a.start = sc, onDone, stPlaying, time.Now()
-	sc.Render(a.ov.canvas, 0)
-	a.ov.present()
-	if !a.ov.visible {
-		a.ov.show()
+func (a *App) prepare() bool {
+	if a.be.Prepare() {
+		return true
 	}
+	if a.be != Backend(a.soft) { // GL can't handle this screen size
+		a.be = a.soft
+		return a.be.Prepare()
+	}
+	return false
+}
+
+func (a *App) info() Info {
+	ox, oy := a.be.Origin()
+	pw, ph := float64(call(pGetSystemMetrics, 0)), float64(call(pGetSystemMetrics, 1))
+	return Info{Now: time.Now(), User: os.Getenv("USERNAME"), Layout: Rect{float64(-ox), float64(-oy), pw, ph}}
+}
+
+func playSound(b []byte) {
+	if len(b) == 0 || regHas(cfgKey, "Muted") {
+		return
+	}
+	call(pPlaySoundW, uintptr(unsafe.Pointer(&b[0])), 0, 0x1|0x2|0x4) // ASYNC|NODEFAULT|MEMORY
+}
+
+func stopSound() { call(pPlaySoundW, 0, 0, 0) }
+
+func (a *App) begin(sc Scene, onDone func(), snd []byte) {
+	if a.scene != nil {
+		a.scene.Release()
+	}
+	a.scene, a.onDone, a.st = sc, onDone, stPlaying
+	sc.Render(0)
+	a.be.Present()
+	a.be.Show()
+	playSound(snd)
+	a.start = time.Now()
 }
 
 func (a *App) playLogin() {
-	a.ov.ensure()
-	a.begin(NewLoginScene(a.ov.w, a.ov.h, a.info(), a.tr), a.finish)
+	if !a.prepare() {
+		return
+	}
+	a.begin(NewLoginScene(a.be, a.tr, a.info()), a.finish, a.sndLogin)
 }
 
 func (a *App) playLock() {
-	if a.st != stIdle {
+	if a.st != stIdle || !a.prepare() {
 		return
 	}
-	a.ov.ensure()
-	a.begin(NewLockScene(a.ov.w, a.ov.h, a.info(), a.tr), func() {
-		a.st, a.holdSince, a.scene = stHold, time.Now(), nil
+	a.begin(NewLockScene(a.be, a.tr, a.info()), func() {
+		a.st, a.holdSince = stHold, time.Now()
 		if call(pLockWorkStation) == 0 {
 			a.finish()
 		}
-	})
+	}, a.sndLock)
 }
 
 // coverForLock puts an opaque sky over the desktop so it is already in
 // place (behind the secure desktop) when the user unlocks.
 func (a *App) coverForLock() {
-	if a.st == stHold {
+	if a.st == stHold || !a.prepare() {
 		return
 	}
-	a.ov.ensure()
-	NewLoginScene(a.ov.w, a.ov.h, a.info(), a.tr).Render(a.ov.canvas, 0)
-	a.ov.present()
-	if !a.ov.visible {
-		a.ov.show()
+	if a.scene != nil {
+		a.scene.Release()
+		a.scene = nil
 	}
-	a.st, a.scene, a.onDone, a.holdSince = stHold, nil, nil, time.Now()
+	holdFrame(a.be, a.tr, a.info())
+	a.be.Present()
+	a.be.Show()
+	a.st, a.onDone, a.holdSince = stHold, nil, time.Now()
 }
 
 func (a *App) finish() {
+	if a.scene != nil {
+		a.scene.Release()
+	}
 	a.st, a.scene, a.onDone = stIdle, nil, nil
-	a.ov.hide()
+	a.be.Hide()
 }
 
 func (a *App) skip() {
 	switch a.st {
 	case stPlaying:
+		stopSound()
 		if cb := a.onDone; cb != nil {
 			a.onDone = nil
 			cb()
@@ -210,14 +286,25 @@ func (a *App) skip() {
 func (a *App) tick() {
 	switch a.st {
 	case stPlaying:
-		done := a.scene.Render(a.ov.canvas, time.Since(a.start).Seconds())
-		a.ov.present()
+		frame := time.Now()
+		done := a.scene.Render(time.Since(a.start).Seconds())
+		a.be.Present()
 		if done {
 			if cb := a.onDone; cb != nil {
 				a.onDone = nil
 				cb()
 			} else {
 				a.finish()
+			}
+			return
+		}
+		if a.be.Throttle() {
+			iv := time.Second / 60
+			if a.be == Backend(a.soft) {
+				iv = time.Second / 30
+			}
+			if d := iv - time.Since(frame); d > 0 {
+				time.Sleep(d)
 			}
 		}
 	case stHold:
@@ -276,6 +363,16 @@ func (a *App) showMenu() {
 		auto |= MF_CHECKED
 	}
 	add(auto, cmdAutostart, "Запускать вместе с Windows")
+	snd := uintptr(MF_STRING)
+	if !regHas(cfgKey, "Muted") {
+		snd |= MF_CHECKED
+	}
+	add(snd, cmdSound, "Звук")
+	cpu := uintptr(MF_STRING)
+	if regHas(cfgKey, "ForceCPU") {
+		cpu |= MF_CHECKED
+	}
+	add(cpu, cmdCPU, "Режим совместимости (без видеокарты)")
 	add(MF_SEPARATOR, 0, "")
 	add(MF_STRING, cmdExit, "Выход")
 	var pt POINT
@@ -292,6 +389,22 @@ func (a *App) showMenu() {
 		a.saveWallpaper()
 	case cmdAutostart:
 		setAutostart(!autostartEnabled())
+	case cmdSound:
+		if regHas(cfgKey, "Muted") {
+			regDelete(cfgKey, "Muted")
+		} else {
+			regSetString(cfgKey, "Muted", "1")
+		}
+	case cmdCPU:
+		if a.st == stIdle {
+			if regHas(cfgKey, "ForceCPU") {
+				regDelete(cfgKey, "ForceCPU")
+			} else {
+				regSetString(cfgKey, "ForceCPU", "1")
+			}
+			a.pickBackend()
+			a.playLogin()
+		}
 	case cmdExit:
 		call(pShellNotifyIconW, NIM_DELETE, uintptr(unsafe.Pointer(&a.nid)))
 		call(pPostQuitMessage, 0)
@@ -305,9 +418,7 @@ func msgBox(text string, flags uintptr) {
 func (a *App) saveWallpaper() {
 	w, h := int(call(pGetSystemMetrics, 0)), int(call(pGetSystemMetrics, 1))
 	info := Info{Now: time.Now(), Layout: Rect{0, 0, float64(w), float64(h)}}
-	bd := NewBackdrop(w, h, info.Layout, info.Now)
-	c := NewCanvas(w, h)
-	bd.Draw(c, 1.0)
+	c := NewBackdrop(w, h, info.Layout, info.Now).bg
 	u := float64(h) / 100
 	ghost := a.tr.Mask("MEMENTO MORI", int(26*u), true)
 	c.Text(ghost, float64(w)*0.95-float64(ghost.TW), 30*u, colCyan, 0.05)
@@ -474,7 +585,6 @@ func main() {
 	} else {
 		call(pSetProcessDPIAware)
 	}
-	call(pTimeBeginPeriod, 1)
 
 	app.inst = call(pGetModuleHandleW, 0)
 	app.tr = newGDIText()
@@ -483,10 +593,11 @@ func main() {
 
 	app.hwnd = call(pCreateWindowExW, 0, uintptr(unsafe.Pointer(u16(mainClass))), uintptr(unsafe.Pointer(u16(appName))),
 		WS_OVERLAPPED, 0, 0, 0, 0, 0, 0, app.inst, 0)
-	app.ov.hwnd = call(pCreateWindowExW, WS_EX_LAYERED|WS_EX_TOPMOST|WS_EX_TOOLWINDOW,
+	app.soft = &SoftBackend{}
+	app.soft.hwnd = call(pCreateWindowExW, WS_EX_LAYERED|WS_EX_TOPMOST|WS_EX_TOOLWINDOW,
 		uintptr(unsafe.Pointer(u16(overlayClass))), uintptr(unsafe.Pointer(u16(appName))),
 		WS_POPUP, 0, 0, 1, 1, 0, 0, app.inst, 0)
-	if app.hwnd == 0 || app.ov.hwnd == 0 {
+	if app.hwnd == 0 || app.soft.hwnd == 0 {
 		msgBox("Не удалось создать окно.", MB_ICONERROR)
 		return
 	}
@@ -497,6 +608,9 @@ func main() {
 		// hotkey taken by another app; tray menu still works
 	}
 	app.addTray()
+	app.sndLock = wav(lockTrack(), 0.8)
+	app.sndLogin = wav(loginTrack(), 0.8)
+	app.pickBackend()
 
 	if !regHas(cfgKey, "Configured") {
 		setAutostart(true)
