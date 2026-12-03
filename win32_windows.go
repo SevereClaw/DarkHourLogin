@@ -61,6 +61,7 @@ var (
 
 	pCreateMutexW     = kernel32.NewProc("CreateMutexW")
 	pGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
+	pDeleteFileW      = kernel32.NewProc("DeleteFileW")
 
 	pShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
 	pShellExecuteW    = shell32.NewProc("ShellExecuteW")

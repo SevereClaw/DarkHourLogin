@@ -18,6 +18,7 @@ const (
 	mainClass     = "DarkHourLoginMain"
 	overlayClass  = "DarkHourLoginOverlay"
 	runKey        = `Software\Microsoft\Windows\CurrentVersion\Run`
+	serializeKey  = `Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize`
 	cfgKey        = `Software\DarkHourLogin`
 	wmTray        = WM_APP + 1
 	wmDemo        = WM_APP + 2
@@ -497,6 +498,15 @@ func regSetString(sub, name, val string) {
 	call(pRegSetValueExW, k, uintptr(unsafe.Pointer(u16(name))), 0, REG_SZ, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)*2))
 }
 
+func regSetDWORD(sub, name string, val uint32) {
+	k, ok := regOpen(sub)
+	if !ok {
+		return
+	}
+	defer call(pRegCloseKey, k)
+	call(pRegSetValueExW, k, uintptr(unsafe.Pointer(u16(name))), 0, REG_DWORD, uintptr(unsafe.Pointer(&val)), 4)
+}
+
 func regDelete(sub, name string) {
 	k, ok := regOpen(sub)
 	if !ok {
@@ -512,9 +522,45 @@ func setAutostart(on bool) {
 	if on {
 		exe, _ := os.Executable()
 		regSetString(runKey, appName, fmt.Sprintf("\"%s\" --boot", exe))
+		tuneStartupDelay(true)
 	} else {
 		regDelete(runKey, appName)
+		tuneStartupDelay(false)
 	}
+}
+
+// Windows holds back HKCU\...\Run programs for several seconds after the
+// desktop appears (and on Windows 11 until the system is "idle"), so the
+// login animation started way too late. These per-user Explorer values turn
+// that delay off. We only touch values the user had not set themselves and
+// remember that, so turning autostart off restores the previous behaviour.
+var startupTweaks = []string{"StartupDelayInMSec", "WaitForIdleState"}
+
+func tuneStartupDelay(on bool) {
+	for _, name := range startupTweaks {
+		flag := "Set" + name
+		if on {
+			if !regHas(serializeKey, name) {
+				regSetDWORD(serializeKey, name, 0)
+				regSetString(cfgKey, flag, "1")
+			}
+		} else if regHas(cfgKey, flag) {
+			regDelete(serializeKey, name)
+			regDelete(cfgKey, flag)
+		}
+	}
+}
+
+// unblockSelf removes the "downloaded from the internet" mark
+// (Zone.Identifier stream) from our exe. With the mark Windows shows
+// "Open File - Security Warning: Run?" when autostart launches the program
+// at sign-in, and the animation waits until the user clicks it.
+func unblockSelf() {
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	call(pDeleteFileW, uintptr(unsafe.Pointer(u16(exe+":Zone.Identifier"))))
 }
 
 // ---------- window procs ----------
@@ -600,6 +646,8 @@ func main() {
 			return
 		}
 	}
+
+	unblockSelf()
 
 	if updatedTo != "" {
 		time.Sleep(1500 * time.Millisecond) // let the old instance release hotkey and tray
