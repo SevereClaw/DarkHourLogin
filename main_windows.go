@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"image"
 	"image/png"
 	"os"
@@ -284,6 +283,9 @@ func (a *App) skip() {
 			a.finish()
 		}
 	case stHold:
+		if boot.waiting { // a click/key reached us, so the desktop is visible
+			boot.waiting, a.locked = false, false
+		}
 		if !a.locked {
 			a.finish()
 		}
@@ -403,7 +405,7 @@ func (a *App) showMenu() {
 	case cmdWallpaper:
 		a.saveWallpaper()
 	case cmdAutostart:
-		setAutostart(!autostartEnabled())
+		go setAutostart(!autostartEnabled(), true)
 	case cmdCheckUpd:
 		upd.manual = true
 		go checkUpdate(a.hwnd)
@@ -516,19 +518,6 @@ func regDelete(sub, name string) {
 	call(pRegDeleteValueW, k, uintptr(unsafe.Pointer(u16(name))))
 }
 
-func autostartEnabled() bool { return regHas(runKey, appName) }
-
-func setAutostart(on bool) {
-	if on {
-		exe, _ := os.Executable()
-		regSetString(runKey, appName, fmt.Sprintf("\"%s\" --boot", exe))
-		tuneStartupDelay(true)
-	} else {
-		regDelete(runKey, appName)
-		tuneStartupDelay(false)
-	}
-}
-
 // Windows holds back HKCU\...\Run programs for several seconds after the
 // desktop appears (and on Windows 11 until the system is "idle"), so the
 // login animation started way too late. These per-user Explorer values turn
@@ -570,9 +559,11 @@ func mainProc(hwnd, msg, wp, lp uintptr) uintptr {
 	case WM_WTSSESSION_CHANGE:
 		switch wp {
 		case WTS_SESSION_LOCK:
+			boot.waiting = false
 			app.locked = true
 			app.coverForLock()
 		case WTS_SESSION_UNLOCK:
+			boot.waiting = false
 			app.locked = false
 			app.playLogin()
 		}
@@ -588,6 +579,11 @@ func mainProc(hwnd, msg, wp, lp uintptr) uintptr {
 			app.showMenu()
 		case WM_LBUTTONDBLCLK:
 			app.playLogin()
+		}
+		return 0
+	case WM_TIMER:
+		if wp == bootTimer {
+			app.bootTick()
 		}
 		return 0
 	case wmDemo:
@@ -633,14 +629,16 @@ func registerClass(name string, proc uintptr) {
 
 func main() {
 	updatedTo := ""
+	isBoot := false
 	for _, a := range os.Args[1:] {
 		if strings.HasPrefix(a, "--updated=") {
 			updatedTo = strings.TrimPrefix(a, "--updated=")
 		}
 		switch a {
 		case "--boot":
+			isBoot = true
 		case "--uninstall":
-			setAutostart(false)
+			setAutostart(false, true)
 			regDelete(cfgKey, "Configured")
 			msgBox("Автозапуск DarkHour Login удалён.", MB_ICONINFO)
 			return
@@ -655,6 +653,9 @@ func main() {
 	mh, _, err := pCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(u16("Local\\DarkHourLogin_Mutex"))))
 	mutexHandle = mh
 	if err == syscall.Errno(183) { // ERROR_ALREADY_EXISTS
+		if isBoot {
+			return // already running (e.g. started by both task and Run key)
+		}
 		if h := call(pFindWindowW, uintptr(unsafe.Pointer(u16(mainClass))), 0); h != 0 {
 			call(pPostMessageW, h, wmDemo, 0, 0)
 		}
@@ -693,19 +694,16 @@ func main() {
 	app.sndLogin = wav(loginTrack(), 0.8)
 	app.pickBackend()
 
-	if !regHas(cfgKey, "Configured") {
-		setAutostart(true)
-		regSetString(cfgKey, "Configured", "1")
-	} else if autostartEnabled() {
-		setAutostart(true) // refresh path if the exe was moved
-	}
-
 	go cleanupOldExe()
+	go configureAutostart(isBoot)
 	startUpdateLoop(app.hwnd)
 	if updatedTo != "" {
 		app.balloon("DarkHour Login", "Обновлено до "+updatedTo)
+	} else if isBoot {
+		// Windows sign-in: we start while "Welcome" is still shown, so wait
+		// for the desktop under a cover and play the entry right as it appears
+		app.startBootWait()
 	} else {
-		// on Windows sign-in (autostart) and on manual launch: play the entry
 		app.playLogin()
 	}
 
