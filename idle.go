@@ -1,0 +1,124 @@
+package main
+
+import (
+	"math"
+	"strings"
+	"time"
+)
+
+// IdleScene is the animated lock screen: a living night sky that loops until
+// a key, click or mouse move ends it (then Windows asks for the password).
+type IdleScene struct {
+	*stage
+	clock func() time.Time
+}
+
+func NewIdleScene(r Renderer, tr TextRenderer, info Info, clock func() time.Time) *IdleScene {
+	s := &IdleScene{stage: newStage(r, tr, info), clock: clock}
+	s.noClock = true
+	return s
+}
+
+func (s *IdleScene) Release() { s.as.Release() }
+
+const idleFly = 19.0 // a butterfly crosses the sky every idleFly seconds
+
+func (s *IdleScene) Render(t float64) bool {
+	now := s.clock()
+	s.info.Now = now
+	s.r.Clear()
+	s.backdrop()
+	s.moonPulse(0.35 + 0.2*math.Sin(t*0.7))
+	s.water(t)
+	s.motes(t)
+	s.drift(t)
+	s.butterfly(math.Mod(t+idleFly-5, idleFly))
+	s.date(t)
+	s.bigClock(t, now)
+	s.hint(t)
+	if f := clamp01(1 - t/0.5); f > 0 { // intro flash
+		s.p.Image(nil, 0, 0, s.W, s.H, light(colPale, 0.35*f))
+	}
+	s.p.Flush()
+	return false
+}
+
+// drift: the faint "MEMENTO MORI" ghost text slides across forever.
+func (s *IdleScene) drift(t float64) {
+	g := s.as.text("MEMENTO MORI", int(26*s.u))
+	span := s.L.W + float64(g.M.TW)
+	x := s.L.X + s.L.W - math.Mod(t*3*s.u, span)
+	s.text(g, x, s.L.Y+30*s.u, solid(colCyan, 0.05))
+}
+
+// bigClock draws HH:MM from single-character glyphs (bounded cache).
+func (s *IdleScene) bigClock(t float64, now time.Time) {
+	u := s.u
+	a := easeOut(t / 0.6)
+	px := int(20 * u)
+	str := now.Format("15:04")
+	x := s.L.X + 7*u - (1-a)*20*u
+	y := s.L.Y + s.L.H - 36*u
+	colon := 0.35 + 0.65*(0.5+0.5*math.Cos(t*math.Pi)) // 1 s blink
+	for _, ch := range str {
+		g := s.as.text(string(ch), px)
+		ca := a
+		if ch == ':' {
+			ca *= colon
+		}
+		s.text(g, x+u, y+u, solid(colDeep, 0.85*ca))
+		s.text(g, x, y, solid(colWhite, ca))
+		x += float64(g.M.TW)
+	}
+	// cyan underline with a light sweeping along it
+	x0, x1 := s.L.X+5*u, x+3*u
+	by := y + 25*u
+	w := (x1 - x0) * a
+	s.p.Poly([]Vec{{x0 + u, by}, {x0 + w + u, by}, {x0 + w, by + 1.1*u}, {x0, by + 1.1*u}}, solid(colCyan, 0.95))
+	sx := x0 + math.Mod(t*0.25, 1)*(x1-x0)
+	s.p.Sprite(s.as.glow, sx, by+0.5*u, 14*u, 5*u, 0, light(colWhite, 0.35*a))
+	if s.info.User != "" {
+		g := s.as.text(strings.ToUpper(s.info.User), int(4.4*u))
+		s.text(g, x0+2*u, by+2.4*u, solid(colWhite, 0.9*a))
+	}
+}
+
+func (s *IdleScene) hint(t float64) {
+	u := s.u
+	g := s.as.text("PRESS ANY KEY", int(2.6*u))
+	a := clamp01((t-1.5)/1) * (0.35 + 0.3*math.Sin(t*2))
+	s.text(g, s.L.X+s.L.W-float64(g.M.TW)-5*u, s.L.Y+s.L.H-7*u, solid(colPale, a))
+}
+
+// butterfly: a glowing butterfly drifts across the sky along a wavy path.
+func (s *IdleScene) butterfly(t float64) {
+	const dur = 9.0
+	if t < 0 || t > dur {
+		return
+	}
+	u, L := s.u, s.L
+	pos := func(t float64) Vec {
+		k := t / dur
+		return Vec{
+			L.X - 10*u + (L.W+20*u)*k,
+			L.Y + L.H*(0.5-0.25*k) + math.Sin(k*math.Pi*3)*L.H*0.06,
+		}
+	}
+	for k := 0; k < 24; k++ { // sparkle trail
+		age := float64(k) * 0.06
+		if t-age < 0 {
+			break
+		}
+		p := pos(t - age)
+		fk := math.Floor((t-age)/0.06) + float64(k)
+		p.X += (hash(fk) - 0.5) * 2 * u
+		p.Y += (hash(fk+1)-0.5)*2*u + age*age*5*u
+		s.p.Sprite(s.as.glow, p.X, p.Y, 2.5*u, 2.5*u, 0, light(colPale, 0.6*(1-age/1.44)))
+	}
+	p, q := pos(t), pos(t+0.05)
+	ang := math.Atan2(q.Y-p.Y, q.X-p.X)
+	flap := math.Abs(math.Cos(t * 2 * math.Pi * 2.2))
+	sz := 7 * u
+	s.p.Sprite(s.as.glow, p.X, p.Y, sz*3, sz*3, 0, light(colCyan, 0.55))
+	s.p.Sprite(s.as.fly, p.X, p.Y, sz*(0.25+0.75*flap), sz, (ang+math.Pi/2)*0.35, Col{1, 1, 1, 1})
+}

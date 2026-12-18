@@ -31,6 +31,7 @@ const (
 	cmdCPU        = 7
 	cmdCheckUpd   = 8
 	cmdAutoUpd    = 9
+	cmdSaver      = 10
 	frameInterval = time.Second / 60
 )
 
@@ -169,6 +170,7 @@ type App struct {
 	taskbarMsg uint32
 	sndLock    []byte
 	sndLogin   []byte
+	saver      bool // running as the screen saver (DarkHourLogin.scr /s)
 }
 
 var app App
@@ -239,7 +241,7 @@ func (a *App) playLock() {
 	}
 	a.begin(NewLockScene(a.be, a.tr, a.info()), func() {
 		a.st, a.holdSince = stHold, time.Now()
-		if call(pLockWorkStation) == 0 {
+		if !lockNow() {
 			a.finish()
 		}
 	}, a.sndLock)
@@ -372,6 +374,11 @@ func (a *App) showMenu() {
 		auto |= MF_CHECKED
 	}
 	add(auto, cmdAutostart, "Запускать вместе с Windows")
+	sv := uintptr(MF_STRING)
+	if saverEnabled() {
+		sv |= MF_CHECKED
+	}
+	add(sv, cmdSaver, "Анимированный экран блокировки")
 	snd := uintptr(MF_STRING)
 	if !regHas(cfgKey, "Muted") {
 		snd |= MF_CHECKED
@@ -406,6 +413,12 @@ func (a *App) showMenu() {
 		a.saveWallpaper()
 	case cmdAutostart:
 		go setAutostart(!autostartEnabled(), true)
+	case cmdSaver:
+		if saverEnabled() {
+			disableSaver()
+		} else if !enableSaver() {
+			msgBox("Не удалось установить анимированный экран блокировки.", MB_ICONERROR)
+		}
 	case cmdCheckUpd:
 		upd.manual = true
 		go checkUpdate(a.hwnd)
@@ -606,6 +619,11 @@ func mainProc(hwnd, msg, wp, lp uintptr) uintptr {
 
 func overlayProc(hwnd, msg, wp, lp uintptr) uintptr {
 	switch uint32(msg) {
+	case WM_MOUSEMOVE:
+		if app.saver && saverInput(msg, lp) {
+			app.skip()
+		}
+		return 0
 	case WM_KEYDOWN, WM_SYSKEYDOWN, WM_LBUTTONDOWN, WM_RBUTTONDOWN:
 		app.skip()
 		return 0
@@ -627,7 +645,21 @@ func registerClass(name string, proc uintptr) {
 	call(pRegisterClassExW, uintptr(unsafe.Pointer(&wc)))
 }
 
+func setDPIAware() {
+	if pSetProcessDpiAwarenessCtx.Find() == nil {
+		call(pSetProcessDpiAwarenessCtx, ^uintptr(3)) // PER_MONITOR_AWARE_V2 (-4)
+	} else {
+		call(pSetProcessDPIAware)
+	}
+}
+
+func newOverlayProc() uintptr { return syscall.NewCallback(overlayProc) }
+
 func main() {
+	if isSaverExe() {
+		saverMain()
+		return
+	}
 	updatedTo := ""
 	isBoot := false
 	for _, a := range os.Args[1:] {
@@ -639,6 +671,7 @@ func main() {
 			isBoot = true
 		case "--uninstall":
 			setAutostart(false, true)
+			disableSaver()
 			regDelete(cfgKey, "Configured")
 			msgBox("Автозапуск DarkHour Login удалён.", MB_ICONINFO)
 			return
@@ -662,16 +695,12 @@ func main() {
 		return
 	}
 
-	if pSetProcessDpiAwarenessCtx.Find() == nil {
-		call(pSetProcessDpiAwarenessCtx, ^uintptr(3)) // PER_MONITOR_AWARE_V2 (-4)
-	} else {
-		call(pSetProcessDPIAware)
-	}
+	setDPIAware()
 
 	app.inst = call(pGetModuleHandleW, 0)
 	app.tr = newGDIText()
 	registerClass(mainClass, syscall.NewCallback(mainProc))
-	registerClass(overlayClass, syscall.NewCallback(overlayProc))
+	registerClass(overlayClass, newOverlayProc())
 
 	app.hwnd = call(pCreateWindowExW, 0, uintptr(unsafe.Pointer(u16(mainClass))), uintptr(unsafe.Pointer(u16(appName))),
 		WS_OVERLAPPED, 0, 0, 0, 0, 0, 0, app.inst, 0)
@@ -695,7 +724,10 @@ func main() {
 	app.pickBackend()
 
 	go cleanupOldExe()
-	go configureAutostart(isBoot)
+	go func() {
+		configureAutostart(isBoot)
+		configureSaver()
+	}()
 	startUpdateLoop(app.hwnd)
 	if updatedTo != "" {
 		app.balloon("DarkHour Login", "Обновлено до "+updatedTo)
@@ -707,6 +739,10 @@ func main() {
 		app.playLogin()
 	}
 
+	messageLoop()
+}
+
+func messageLoop() {
 	var msg MSG
 	for {
 		if app.st != stIdle {
@@ -719,7 +755,11 @@ func main() {
 				call(pDispatchMessageW, uintptr(unsafe.Pointer(&msg)))
 			}
 			app.tick()
-			if d := frameInterval - time.Since(frameStart); d > 0 && app.st == stPlaying {
+			iv := frameInterval
+			if app.saver {
+				iv = time.Second / 30 // runs for hours: keep the GPU cool
+			}
+			if d := iv - time.Since(frameStart); d > 0 && app.st == stPlaying {
 				time.Sleep(d)
 			}
 			continue

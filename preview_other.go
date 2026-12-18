@@ -121,6 +121,14 @@ func main() {
 	r := NewSoftRenderer(out)
 	n := 0
 	fps := 30.0
+	if len(os.Args) > 3 && os.Args[3] == "idle" {
+		idle := NewIdleScene(r, tr, info, func() time.Time { return now })
+		for i, t := range []float64{0.2, 3, 7.5, 9, 30} {
+			idle.Render(t)
+			save(out, desk, filepath.Join(dir, fmt.Sprintf("idle%d.png", i)))
+		}
+		return
+	}
 	var total time.Duration
 	lock := NewLockScene(r, tr, info)
 	for t := 0.0; ; t += 1 / fps {

@@ -162,6 +162,9 @@ type stage struct {
 	u    float64
 	W, H float64
 	bd   *Backdrop
+	// noClock leaves HH:MM out of the date box (the idle screen draws its
+	// own big clock; this also keeps the glyph cache from growing)
+	noClock bool
 }
 
 func newStage(r Renderer, tr TextRenderer, info Info) *stage {
@@ -311,7 +314,11 @@ func (s *stage) date(t float64) {
 	now := s.info.Now
 	gDate := s.as.text(fmt.Sprintf("%d/%d", int(now.Month()), now.Day()), int(10*u))
 	gDay := s.as.text(strings.ToUpper(now.Weekday().String()[:3]), int(4.6*u))
-	gTod := s.as.text(timeOfDay(now)+"   "+now.Format("15:04"), int(3.3*u))
+	tod := timeOfDay(now) + "   " + now.Format("15:04")
+	if s.noClock {
+		tod = timeOfDay(now)
+	}
+	gTod := s.as.text(tod, int(3.3*u))
 	right := L.X + L.W - 5*u + (1-a)*35*u
 	dateX := right - float64(gDay.M.TW) - 1.4*u - float64(gDate.M.TW)
 	left := dateX - 10*u
