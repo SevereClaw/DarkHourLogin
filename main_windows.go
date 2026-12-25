@@ -1,7 +1,6 @@
 package main
 
 import (
-	"image"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -220,7 +219,11 @@ func displayName() string {
 	return windowsUser()
 }
 
-func loadSettings() { applySettings(parseSettings(regGetString(cfgKey, "Settings"))) }
+func loadSettings() {
+	mediaDir = filepath.Dir(saverPath())
+	applySettings(parseSettings(regGetString(cfgKey, "Settings")))
+}
+
 func saveSettings() { regSetString(cfgKey, "Settings", cfg.encode()) }
 
 func (a *App) registerHotkey() {
@@ -233,36 +236,61 @@ func (a *App) registerHotkey() {
 // soundBank keeps the synthesized effects for the current speed and volume.
 type soundBank struct {
 	sync.Mutex
-	speed       int
-	volume      int
-	lockT, logT track
-	lock, login []byte
-	playing     []byte // PlaySound reads it asynchronously: keep it alive
+	speed   int
+	volume  int
+	lockT   track
+	logT    [animRandom]track
+	own     [2]string // the user's own lock and login sounds
+	lock    []byte
+	login   [animRandom][]byte
+	playing []byte // PlaySound reads it asynchronously: keep it alive
 }
 
 var sounds soundBank
 
-func (b *soundBank) build(speed, volume int) {
+// build prepares the sounds for c; only what changed is made again.
+func (b *soundBank) build(c Settings) {
 	b.Lock()
 	defer b.Unlock()
-	if b.speed == speed && b.volume == volume {
-		return
+	if own := [2]string{c.LockSound, c.LoginSound}; b.speed != c.Speed || b.volume != c.Volume || b.own != own {
+		if b.speed != c.Speed {
+			b.lockT, b.logT = nil, [animRandom]track{}
+		}
+		b.speed, b.volume, b.own = c.Speed, c.Volume, own
+		b.lock, b.login = nil, [animRandom][]byte{}
 	}
-	if b.speed != speed {
-		b.lockT, b.logT = lockTrack(float64(speed)/100), loginTrack(float64(speed)/100)
+	volume := float64(c.Volume) / 100
+	if b.lock == nil {
+		if b.lock = userSound(c.LockSound, volume); b.lock == nil {
+			if b.lockT == nil {
+				b.lockT = lockTrack(c.speed())
+			}
+			b.lock = wav(b.lockT, volume)
+		}
 	}
-	b.speed, b.volume = speed, volume
-	b.lock, b.login = wav(b.lockT, float64(volume)/100), wav(b.logT, float64(volume)/100)
+	for i := range b.login {
+		if b.login[i] != nil || c.LoginAnim != i && c.LoginAnim != animRandom {
+			continue
+		}
+		if b.login[i] = userSound(c.LoginSound, volume); b.login[i] == nil {
+			if b.logT[i] == nil {
+				b.logT[i] = loginTrack(c.speed(), i)
+			}
+			b.login[i] = wav(b.logT[i], volume)
+		}
+	}
 }
 
-func (b *soundBank) rebuild() { go b.build(cfg.Speed, cfg.Volume) }
+func (b *soundBank) rebuild() { go b.build(cfg) }
 
-func (b *soundBank) get(login bool) []byte {
-	b.build(cfg.Speed, cfg.Volume)
-	if login {
-		return b.login
-	}
+func (b *soundBank) forLock() []byte {
+	b.build(cfg)
 	return b.lock
+}
+
+func (b *soundBank) forLogin(anim int) []byte {
+	b.build(cfg)
+	return b.login[anim]
 }
 
 func playSound(b []byte) {
@@ -295,7 +323,8 @@ func (a *App) playLogin() {
 	if !a.prepare() {
 		return
 	}
-	a.begin(NewLoginScene(a.be, a.tr, a.info()), a.finish, sounds.get(true))
+	sc := NewLoginScene(a.be, a.tr, a.info())
+	a.begin(sc, a.finish, sounds.forLogin(sc.anim))
 }
 
 func (a *App) playLock() {
@@ -307,7 +336,7 @@ func (a *App) playLock() {
 		if !lockNow() {
 			a.finish()
 		}
-	}, sounds.get(false))
+	}, sounds.forLock())
 }
 
 // coverForLock puts an opaque sky over the desktop so it is already in
@@ -531,14 +560,11 @@ func msgBox(text string, flags uintptr) {
 func (a *App) saveWallpaper() {
 	w, h := int(call(pGetSystemMetrics, 0)), int(call(pGetSystemMetrics, 1))
 	info := Info{Now: time.Now(), Layout: Rect{0, 0, float64(w), float64(h)}}
+	refreshPalette(info.Now)
 	c := NewBackdrop(w, h, info.Layout, info.Now).bg
 	u := float64(h) / 100
 	ghost := a.tr.Mask(cfg.ghost(), int(26*u), true)
 	c.Text(ghost, float64(w)*0.95-float64(ghost.TW), 30*u, colCyan, 0.05)
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for i, p := range c.Pix {
-		img.Pix[i*4], img.Pix[i*4+1], img.Pix[i*4+2], img.Pix[i*4+3] = uint8(p>>16), uint8(p>>8), uint8(p), 255
-	}
 	dir := filepath.Join(os.Getenv("USERPROFILE"), "Pictures")
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		exe, _ := os.Executable()
@@ -547,7 +573,7 @@ func (a *App) saveWallpaper() {
 	path := filepath.Join(dir, "DarkHourLockScreen.png")
 	f, err := os.Create(path)
 	if err == nil {
-		err = png.Encode(f, img)
+		err = png.Encode(f, rgbaOf(c))
 		f.Close()
 	}
 	if err != nil {
@@ -810,10 +836,15 @@ func main() {
 	call(pWTSRegisterSessionNotification, app.hwnd, 0)
 	app.registerHotkey()
 	app.addTray()
-	sounds.build(cfg.Speed, cfg.Volume)
+	sounds.build(cfg)
 	app.pickBackend()
 
 	go cleanupOldExe()
+	used := map[string]bool{cfg.Image: true, cfg.LoginSound: true, cfg.LockSound: true}
+	for _, p := range parseProfiles(regGetString(cfgKey, "Profiles")) {
+		used[p.Look.Image], used[p.Look.LoginSound], used[p.Look.LockSound] = true, true, true
+	}
+	pruneMedia(used)
 	go func() {
 		configureAutostart(isBoot)
 		configureSaver()

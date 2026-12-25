@@ -7,7 +7,9 @@ package main
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -37,6 +39,12 @@ type Host interface {
 	HotkeyOK() bool
 	EditText(r Rect, px int, text string, changed func(string))
 	EndEdit()
+	// PickFile shows an open dialog; empty means cancelled.
+	PickFile(title, filter, pattern string) string
+	Copy(text string) bool
+	Paste() string
+	Profiles() string
+	SaveProfiles(s string)
 }
 
 const (
@@ -56,6 +64,8 @@ const (
 	wPrimary
 	wSwatch
 	wHotkey
+	wFile
+	wProfile
 )
 
 type widget struct {
@@ -79,6 +89,7 @@ type widget struct {
 	placeholder string
 
 	swatch RGB
+	clear  func() // the cross at the right end
 }
 
 func (w *widget) active() bool { return w.enabled == nil || w.enabled() }
@@ -91,10 +102,12 @@ const (
 	keyLeft
 	keyRight
 	keyEnter
+	keyDelete
 )
 
 const (
 	pgHome = iota
+	pgProfiles
 	pgLook
 	pgText
 	pgAnim
@@ -102,7 +115,7 @@ const (
 	pgSystem
 )
 
-var pageNames = []string{"Главная", "Оформление", "Тексты", "Анимация", "Блокировка", "Звук и система"}
+var pageNames = []string{"Главная", "Профили", "Оформление", "Тексты", "Анимация", "Блокировка", "Звук и система"}
 
 var themes = []struct {
 	name     string
@@ -134,6 +147,12 @@ type Launcher struct {
 	capturing  bool
 	editing    *widget
 	resetArmed bool
+	delArmed   string // profile waiting for a second click on its cross
+	newName    string // name typed for the next profile
+	note       string // result of the last action
+	noteBad    bool
+	profiles   []Profile
+	gen        int // palette of the drawn window
 	capCenter  map[string]float64
 
 	pv preview
@@ -141,6 +160,7 @@ type Launcher struct {
 
 func NewLauncher(h Host, tr TextRenderer) *Launcher {
 	l := &Launcher{host: h, tr: tr, hot: -1, drag: -1, capCenter: map[string]float64{}}
+	l.profiles = parseProfiles(h.Profiles())
 	l.setPage(pgHome)
 	return l
 }
@@ -182,6 +202,7 @@ func (l *Launcher) setPage(p int) {
 	l.stopCapture()
 	l.host.EndEdit()
 	l.page, l.hot, l.focus, l.drag, l.resetArmed = p, -1, p, -1, false
+	l.delArmed, l.note = "", ""
 	l.ws = nil
 	l.dirty = true
 	for i, name := range pageNames {
@@ -225,21 +246,46 @@ func (l *Launcher) setPage(p int) {
 			&widget{kind: wButton, r: Rect{colX + 246, by, 230, 44}, label: "Заблокировать", act: h.PlayLock})
 		l.previewTabs(Rect{rightX - 264, 44, 264, 30})
 
+	case pgProfiles:
+		kind := pvLogin
+		if keep := l.pv.kind; keep != pvNone {
+			kind = keep
+		}
+		l.pv.place(Rect{pvX, topY, pvW, pvW * 9 / 16}, kind)
+		for _, pr := range l.profiles {
+			w := add(42, &widget{kind: wProfile, label: pr.Name, swatch: tintTo(RGB{70, 200, 255}, pr.Look.Hue, pr.Look.Sat),
+				on:    func() bool { return cfg.look() == pr.Look },
+				act:   func() { l.delArmed = ""; l.change(func(c *Settings) { *c = c.withLook(pr.Look) }) },
+				clear: func() { l.deleteProfile(pr.Name) }})
+			w.r.X -= 4
+		}
+		l.previewTabs(Rect{pvX, topY + pvW*9/16 + 14, pvW, 32})
+		ry := topY + pvW*9/16 + 62
+		half := (pvW - 10) / 2
+		l.ws = append(l.ws,
+			&widget{kind: wText, r: Rect{pvX, ry, pvW, 60}, label: "Название нового профиля", placeholder: l.freeName(),
+				text: func() string { return l.newName }, setText: func(s string) { l.newName, l.dirty = s, true }},
+			&widget{kind: wPrimary, r: Rect{pvX, ry + 72, pvW, 40}, label: "Сохранить как профиль", act: l.saveProfile},
+			&widget{kind: wButton, r: Rect{pvX, ry + 122, half, 40}, label: "Скопировать код", act: l.copyCode},
+			&widget{kind: wButton, r: Rect{pvX + half + 10, ry + 122, half, 40}, label: "Вставить код", act: l.pasteCode})
+
 	case pgLook:
 		l.pv.place(Rect{pvX, topY, pvW, pvW * 9 / 16}, pvIdle)
+		flag("Цвета по времени суток", "Рассвет, день, закат, вечер, полночь", func(c *Settings) *bool { return &c.AutoTheme })
+		manual := func() bool { return !cfg.AutoTheme }
 		y += 28 // caption
 		sw := colW / float64(len(themes))
 		for i, t := range themes {
-			l.ws = append(l.ws, &widget{kind: wSwatch, r: Rect{colX + float64(i)*sw, y, sw - 6, 38}, label: t.name,
+			l.ws = append(l.ws, &widget{kind: wSwatch, enabled: manual, r: Rect{colX + float64(i)*sw, y, sw - 6, 38}, label: t.name,
 				swatch: tintTo(RGB{70, 200, 255}, t.hue, t.sat),
 				on:     func() bool { return cfg.Hue == t.hue && cfg.Sat == t.sat },
 				act:    func() { l.change(func(c *Settings) { c.Hue, c.Sat = t.hue, t.sat }) }})
 		}
 		y += 38 + 32
 		w := number(wSlider, 50, "Оттенок", func(c *Settings) *int { return &c.Hue })
-		w.max, w.step, w.unit = 359, 3, "°"
+		w.max, w.step, w.unit, w.enabled = 359, 3, "°", manual
 		w = number(wSlider, 50, "Насыщенность", func(c *Settings) *int { return &c.Sat })
-		w.max, w.step, w.unit = 130, 5, "%"
+		w.max, w.step, w.unit, w.enabled = 130, 5, "%", manual
 		add(60, &widget{kind: wSeg, label: "Луна", opts: []string{"Реальная фаза", "Полнолуние"},
 			val: func() int {
 				if cfg.FullMoon {
@@ -250,6 +296,14 @@ func (l *Launcher) setPage(p int) {
 			set: func(v int) { l.change(func(c *Settings) { c.FullMoon = v == 1 }) }})
 		flag("Календарь", "Дата, день недели и время суток", func(c *Settings) *bool { return &c.Calendar })
 		l.sidePreview()
+		y = topY + pvW*9/16 + 120
+		w = l.fileField(add, "Свой фон", "ночное небо — нажми, чтобы сменить", "Картинки", "*.jpg;*.jpeg;*.png;*.gif", importPhoto,
+			func(c *Settings) *string { return &c.Image })
+		w.r.X, w.r.W = pvX, pvW
+		w = number(wSlider, 50, "Затемнение фона", func(c *Settings) *int { return &c.Dim })
+		w.max, w.step, w.unit = 80, 5, "%"
+		w.r.X, w.r.W = pvX, pvW
+		w.enabled = func() bool { return cfg.Image != "" }
 
 	case pgText:
 		l.pv.place(Rect{pvX, topY, pvW, pvW * 9 / 16}, pvLogin)
@@ -262,10 +316,13 @@ func (l *Launcher) setPage(p int) {
 
 	case pgAnim:
 		l.pv.place(Rect{pvX, topY, pvW, pvW * 9 / 16}, pvLogin)
-		w := number(wSlider, 50, "Скорость анимации", func(c *Settings) *int { return &c.Speed })
+		w := number(wSeg, 60, "Как открывается рабочий стол", func(c *Settings) *int { return &c.LoginAnim })
+		w.opts = []string{"Зеркало", "Бабочки", "Волна", "Клинки", "Любая"}
+		w = number(wSlider, 50, "Скорость анимации", func(c *Settings) *int { return &c.Speed })
 		w.min, w.max, w.step, w.unit = 50, 200, 5, "%"
 		w = number(wSeg, 60, "Осколки", func(c *Settings) *int { return &c.Shards })
 		w.opts = []string{"Крупные", "Обычные", "Мелкие"}
+		w.enabled = func() bool { return cfg.LoginAnim == animShatter || cfg.LoginAnim == animRandom }
 		flag("Бабочка", "", func(c *Settings) *bool { return &c.Butterfly })
 		flag("Светлячки", "", func(c *Settings) *bool { return &c.Motes })
 		flag("Вспышки и тряска", "Выключи, если глазам неприятно", func(c *Settings) *bool { return &c.Flashes })
@@ -289,6 +346,8 @@ func (l *Launcher) setPage(p int) {
 			set: func(v int) { l.change(func(c *Settings) { c.Clock12 = v == 1 }) }})
 		flag("Подсказка PRESS ANY KEY", "", func(c *Settings) *bool { return &c.IdleHint })
 		add(60, &widget{kind: wHotkey, label: "Клавиши блокировки"})
+		flag("Заряд батареи", "Для ноутбуков", func(c *Settings) *bool { return &c.Battery })
+		text("Погода: твой город", "не задан — погода выключена", func(c *Settings) *string { return &c.City })
 		l.sidePreview()
 
 	case pgSystem:
@@ -297,6 +356,11 @@ func (l *Launcher) setPage(p int) {
 		w := number(wSlider, 50, "Громкость", func(c *Settings) *int { return &c.Volume })
 		w.max, w.step, w.unit = 100, 5, "%"
 		w.enabled = func() bool { return !h.Muted() }
+		wavs := func(label string, f func(c *Settings) *string) {
+			l.fileField(add, label, "стандартный — нажми, чтобы сменить", "Звук WAV", "*.wav", importSound, f)
+		}
+		wavs("Звук входа", func(c *Settings) *string { return &c.LoginSound })
+		wavs("Звук блокировки", func(c *Settings) *string { return &c.LockSound })
 		system("Запускать вместе с Windows", "", h.Autostart, h.SetAutostart)
 		system("Автообновление", "Новые версии ставятся сами", h.AutoUpdate, h.SetAutoUpdate)
 		system("Режим совместимости", "Без видеокарты: если фон чёрный", h.ForceCPU, h.SetForceCPU)
@@ -310,6 +374,118 @@ func (l *Launcher) setPage(p int) {
 		} {
 			l.ws = append(l.ws, &widget{kind: wButton, r: Rect{pvX, topY + float64(i)*56, pvW, 44}, label: b.label, act: b.act})
 		}
+	}
+}
+
+type addFunc = func(h float64, w *widget) *widget
+
+// fileField lets the user pick a file, which is copied into our folder.
+func (l *Launcher) fileField(add addFunc, label, empty, filter, pattern string, load func(path string) (string, error), f func(c *Settings) *string) *widget {
+	w := &widget{kind: wFile, label: label, placeholder: empty,
+		text: func() string {
+			if *f(&cfg) == "" {
+				return ""
+			}
+			return "выбран свой файл"
+		},
+		act: func() {
+			path := l.host.PickFile(label, filter, pattern)
+			if path == "" {
+				return
+			}
+			name, err := load(path)
+			if err != nil {
+				l.say("Не получилось: "+err.Error(), true)
+				return
+			}
+			l.change(func(c *Settings) { *f(c) = name })
+			l.say(label+": готово", false)
+		}}
+	w.clear = func() { l.change(func(c *Settings) { *f(c) = "" }) }
+	return add(60, w)
+}
+
+func (l *Launcher) say(s string, bad bool) { l.note, l.noteBad, l.dirty = s, bad, true }
+
+// ---------- profiles ----------
+
+func (l *Launcher) freeName() string {
+	for i := 1; ; i++ {
+		name := "Профиль " + strconv.Itoa(i)
+		if !slices.ContainsFunc(l.profiles, func(p Profile) bool { return strings.EqualFold(p.Name, name) }) {
+			return name
+		}
+	}
+}
+
+func (l *Launcher) storeProfiles(ps []Profile) {
+	l.profiles = ps
+	l.host.SaveProfiles(encodeProfiles(ps))
+	focus := l.focus
+	l.setPage(pgProfiles)
+	l.focus = min(focus, len(l.ws)-1)
+}
+
+func (l *Launcher) addProfile(p Profile, done string) bool {
+	ps, ok := putProfile(slices.Clone(l.profiles), p)
+	if !ok {
+		l.say(fmt.Sprintf("Уже %d профилей: удали лишний крестиком", maxProfiles), true)
+		return false
+	}
+	l.storeProfiles(ps)
+	l.say(done, false)
+	return true
+}
+
+func (l *Launcher) saveProfile() {
+	name := strings.TrimSpace(l.newName)
+	if name == "" {
+		name = l.freeName()
+	}
+	if l.addProfile(Profile{name, cfg.look()}, "Сохранено: "+name) {
+		l.newName = ""
+	}
+}
+
+func (l *Launcher) deleteProfile(name string) {
+	if l.delArmed != name {
+		l.delArmed, l.dirty = name, true
+		return
+	}
+	l.storeProfiles(slices.DeleteFunc(slices.Clone(l.profiles), func(p Profile) bool { return p.Name == name }))
+}
+
+func (l *Launcher) copyCode() {
+	p := Profile{"Профиль", cfg.look()}
+	for _, q := range l.profiles {
+		if q.Look == p.Look {
+			p.Name = q.Name
+		}
+	}
+	if n := strings.TrimSpace(l.newName); n != "" {
+		p.Name = n
+	}
+	switch {
+	case !l.host.Copy(shareCode(p)):
+		l.say("Буфер обмена занят, попробуй ещё раз", true)
+	case cfg.Image != "" || cfg.LoginSound != "" || cfg.LockSound != "":
+		l.say("Код скопирован (без своей картинки и звуков)", false)
+	default:
+		l.say("Код скопирован, отправь его другу", false)
+	}
+}
+
+func (l *Launcher) pasteCode() {
+	p, err := parseCode(l.host.Paste())
+	if err != nil {
+		l.say(err.Error(), true)
+		return
+	}
+	if old := slices.IndexFunc(l.profiles, func(q Profile) bool { return strings.EqualFold(q.Name, p.Name) }); old >= 0 && l.profiles[old].Look != p.Look {
+		p.Name = l.freeName() // never overwrite the user's own profile
+	}
+	if l.addProfile(p, "Добавлен: "+p.Name) {
+		l.change(func(c *Settings) { *c = c.withLook(p.Look) })
 	}
 }
 
@@ -384,7 +560,16 @@ func (l *Launcher) MouseDown(x, y float64) {
 	}
 	w := l.ws[i]
 	l.focus = i
+	if w.kind != wProfile {
+		l.delArmed = ""
+	}
 	switch w.kind {
+	case wFile, wProfile:
+		if w.clear != nil && x/l.k > w.r.X+w.r.W-36 && (w.kind == wProfile || w.text() != "") {
+			w.clear()
+		} else {
+			w.act()
+		}
 	case wSlider:
 		l.drag = i
 		l.dragTo(x)
@@ -454,6 +639,10 @@ func (l *Launcher) Key(k uiKey) {
 	case keyEnter:
 		if w := l.ws[l.focus]; w.active() {
 			l.activate(w)
+		}
+	case keyDelete:
+		if w := l.ws[l.focus]; w.clear != nil {
+			w.clear()
 		}
 	case keyLeft, keyRight:
 		w := l.ws[l.focus]
@@ -528,6 +717,24 @@ func hotkeyName(mod, vk uint32) string {
 
 // Frame redraws what changed; false means the picture is the same.
 func (l *Launcher) Frame() bool {
+	if refreshPalette(time.Now()); l.gen != palGen { // the theme follows the clock
+		l.gen, l.bg, l.pv.stale, l.dirty = palGen, nil, true, true
+	}
+	if l.page == pgLock && cfg.City == "" && l.note != "" {
+		l.say("", false)
+	}
+	if l.page == pgLock && cfg.City != "" {
+		r, bad := weather.get(cfg.City, time.Now())
+		s := "Погода: загружаю…"
+		if r != nil {
+			s = "Погода: " + r.String()
+		} else if bad != "" {
+			s = bad
+		}
+		if s != l.note {
+			l.say(s, bad != "")
+		}
+	}
 	full := l.dirty
 	if full {
 		l.dirty = false
@@ -608,8 +815,8 @@ func (l *Launcher) label(s string, x, cy, px, maxW float64, bold bool, col RGB, 
 }
 
 func (l *Launcher) labelMid(s string, r Rect, px float64, bold bool, col RGB, a float64) {
-	w := math.Min(l.width(s, px, bold), r.W-16)
-	l.label(s, r.X+(r.W-w)/2, r.Y+r.H/2, px, r.W-16, bold, col, a)
+	w := math.Min(l.width(s, px, bold), r.W-12)
+	l.label(s, r.X+(r.W-w)/2, r.Y+r.H/2, px, r.W-12, bold, col, a)
 }
 
 func (l *Launcher) background() *Canvas {
@@ -640,6 +847,8 @@ func (l *Launcher) background() *Canvas {
 	return b
 }
 
+var noteY = map[int]float64{pgProfiles: 540, pgLook: 588, pgLock: 420, pgSystem: 330}
+
 var ink = RGB{2, 8, 28} // text on bright controls
 
 func (l *Launcher) draw() {
@@ -660,11 +869,21 @@ func (l *Launcher) draw() {
 				name = t.name
 			}
 		}
-		w := l.label("Тема", colX, topY+10, 15, 0, false, colWhite, 1)
-		l.label(name, colX+w+10, topY+10, 15, colW-w-10, false, colCyan, 1)
+		if cfg.AutoTheme {
+			name = "меняется сама"
+		}
+		w := l.label("Тема", colX, topY+58, 15, 0, false, colWhite, 1)
+		l.label(name, colX+w+10, topY+58, 15, colW-w-10, false, colCyan, 1)
 	case pgSystem:
-		l.label("Настройки сохраняются сразу. Закрытое окно можно", pvX, topY+190, 12.5, pvW, false, colPale, 0.8)
-		l.label("открыть значком с луной возле часов.", pvX, topY+208, 12.5, pvW, false, colPale, 0.8)
+		l.label("Настройки сохраняются сразу. Закрытое окно можно", pvX, topY+186, 12.5, pvW, false, colPale, 0.8)
+		l.label("открыть значком с луной возле часов.", pvX, topY+204, 12.5, pvW, false, colPale, 0.8)
+	}
+	if l.note != "" {
+		col := colCyan
+		if l.noteBad {
+			col = RGB{255, 170, 120}
+		}
+		l.label(l.note, pvX, noteY[l.page], 13.5, pvW, false, col, 1)
 	}
 	for i, w := range l.ws {
 		l.drawWidget(w, i == l.hot || i == l.drag, i)
@@ -758,7 +977,7 @@ func (l *Launcher) drawWidget(w *widget, hot bool, i int) {
 		if w.unit == "°" { // the hue slider shows the colours themselves
 			const n = 48
 			for j := 0; j < n; j++ {
-				l.poly(tintTo(RGB{70, 200, 255}, j*359/(n-1), 100), 1,
+				l.poly(tintTo(RGB{70, 200, 255}, j*359/(n-1), 100), al,
 					Vec{b.X + b.W*float64(j)/n, b.Y}, Vec{b.X + b.W*float64(j+1)/n + 0.5, b.Y},
 					Vec{b.X + b.W*float64(j+1)/n + 0.5, b.Y + b.H}, Vec{b.X + b.W*float64(j)/n, b.Y + b.H})
 			}
@@ -776,21 +995,27 @@ func (l *Launcher) drawWidget(w *widget, hot bool, i int) {
 			l.label(w.label, r.X, r.Y+12, 15, r.W, false, colWhite, al)
 		}
 		b := segBox(w)
-		l.slab(b, 8, colDeep, 0.8)
-		l.frameBox(b, 8, colPale, 0.35+0.3*ha)
+		l.slab(b, 8, colDeep, 0.8*al)
+		l.frameBox(b, 8, colPale, (0.35+0.3*ha)*al)
 		n := float64(len(w.opts))
 		sw := (b.W - 8) / n
+		px := 14.0
+		for _, o := range w.opts { // one size for all options
+			if tw := l.width(o, 14, false); tw > sw-10 {
+				px = math.Min(px, 14*(sw-10)/tw)
+			}
+		}
 		for j, o := range w.opts {
 			s := Rect{b.X + float64(j)*sw, b.Y, sw + 8, b.H}
 			if j == w.val() {
-				l.slab(s, 8, colCyan, 1)
-				l.labelMid(o, s, 14, false, ink, 1)
+				l.slab(s, 8, colCyan, al)
+				l.labelMid(o, s, px, false, ink, al)
 			} else {
-				l.labelMid(o, s, 14, false, colWhite, 0.85)
+				l.labelMid(o, s, px, false, colWhite, 0.85*al)
 			}
 		}
 
-	case wText, wHotkey:
+	case wText, wHotkey, wFile:
 		l.label(w.label, r.X, r.Y+10, 15, r.W, false, colWhite, 1)
 		b := fieldBox(w)
 		act := l.editing == w || w.kind == wHotkey && l.capturing
@@ -801,7 +1026,7 @@ func (l *Launcher) drawWidget(w *widget, hot bool, i int) {
 			l.frameBox(b, 0, colPale, 0.35+0.35*ha)
 		}
 		s, a, col := "", 1.0, colWhite
-		if w.kind == wText {
+		if w.kind != wHotkey {
 			if s = w.text(); s == "" {
 				s, a, col = w.placeholder, 0.55, colPale
 			}
@@ -816,7 +1041,30 @@ func (l *Launcher) drawWidget(w *widget, hot bool, i int) {
 				s += " — занято другой программой"
 			}
 		}
-		l.label(s, b.X+12, b.Y+b.H/2, 15, b.W-24, false, col, a)
+		room := b.W - 24
+		if w.kind == wFile && w.text() != "" {
+			room -= 28
+			l.cross(b.X+b.W-18, b.Y+b.H/2, colPale, 0.7+0.3*ha)
+		}
+		l.label(s, b.X+12, b.Y+b.H/2, 15, room, false, col, a*al)
+
+	case wProfile:
+		on := w.on()
+		if on {
+			l.slab(r, 12, colCyan, 0.3)
+			l.frameBox(r, 12, colCyan, 1)
+		} else {
+			l.slab(r, 12, colDeep, 0.8)
+			l.slab(r, 12, colCyan, 0.18*ha)
+			l.frameBox(r, 12, colPale, 0.3+0.3*ha)
+		}
+		l.slab(Rect{r.X + 14, r.Y + 10, 30, r.H - 20}, 7, w.swatch, 1)
+		if l.delArmed == w.label {
+			l.label("Удалить? Нажми × ещё раз", r.X+58, r.Y+r.H/2, 15, r.W-100, false, RGB{255, 170, 120}, 1)
+		} else {
+			l.label(w.label, r.X+58, r.Y+r.H/2, 16, r.W-100, true, colWhite, 1)
+		}
+		l.cross(r.X+r.W-24, r.Y+r.H/2, colPale, 0.55+0.45*ha)
 
 	case wButton, wPrimary:
 		s := w.label
@@ -835,13 +1083,20 @@ func (l *Launcher) drawWidget(w *widget, hot bool, i int) {
 		l.labelMid(s, r, 16, true, colWhite, al)
 
 	case wSwatch:
-		l.slab(r, 9, w.swatch, 0.8+0.2*ha)
-		if w.on() {
+		l.slab(r, 9, w.swatch, (0.8+0.2*ha)*al)
+		if w.on() && w.active() {
 			l.frameBox(Rect{r.X - 3, r.Y - 4, r.W + 6, r.H + 8}, 10, colWhite, 1)
 		}
 	}
 	if l.keyboard && i == l.focus {
 		l.frameBox(Rect{r.X - 5, r.Y - 3, r.W + 10, r.H + 6}, 0, colWhite, 0.9)
+	}
+}
+
+func (l *Launcher) cross(x, y float64, col RGB, a float64) {
+	const d = 5
+	for _, s := range [2]float64{1, -1} {
+		l.c.Line(Vec{(x - d) * l.k, (y - d*s) * l.k}, Vec{(x + d) * l.k, (y + d*s) * l.k}, 1.8*l.k, col, a)
 	}
 }
 

@@ -122,6 +122,10 @@ func NewBackdrop(w, h int, L Rect, now time.Time) *Backdrop {
 	b := backdropGeom(L, now)
 	b.bg = NewCanvas(w, h)
 	c := b.bg
+	if img := userPhoto(); img != nil {
+		drawCover(c, img, L, float64(cfg.Dim)/100)
+		return b
+	}
 	skyTop, skyLow := tint(RGB{2, 6, 24}), tint(RGB{16, 52, 135})
 	seaTop, seaLow := tint(RGB{10, 44, 112}), tint(RGB{2, 9, 34})
 	for y := 0; y < h; y++ {

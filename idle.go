@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -11,11 +12,14 @@ import (
 type IdleScene struct {
 	*stage
 	clock func() time.Time
+	gen   int // palette the stage was built with
+	power power
+	seen  time.Time // last battery check
 }
 
 func NewIdleScene(r Renderer, tr TextRenderer, info Info, clock func() time.Time) *IdleScene {
 	s := &IdleScene{stage: newStage(r, tr, info), clock: clock}
-	s.noClock = true
+	s.noClock, s.gen = true, palGen
 	return s
 }
 
@@ -26,6 +30,11 @@ const idleFly = 19.0 // a butterfly crosses the sky every idleFly seconds
 func (s *IdleScene) Render(t float64) bool {
 	now := s.clock()
 	s.info.Now = now
+	if refreshPalette(now); s.gen != palGen { // the theme follows the clock
+		s.as.Release()
+		s.stage = newStage(s.r, s.as.tr, s.info)
+		s.noClock, s.gen = true, palGen
+	}
 	s.r.Clear()
 	s.backdrop()
 	s.moonPulse(0.35 + 0.2*math.Sin(t*0.7))
@@ -36,6 +45,7 @@ func (s *IdleScene) Render(t float64) bool {
 		s.butterfly(math.Mod(t+idleFly-5, idleFly))
 	}
 	s.date(t)
+	s.facts(t, now)
 	if cfg.IdleClock {
 		s.bigClock(t, now)
 	}
@@ -127,4 +137,47 @@ func (s *IdleScene) butterfly(t float64) {
 	sz := 7 * u
 	s.p.Sprite(s.as.glow, p.X, p.Y, sz*3, sz*3, 0, light(colCyan, 0.55))
 	s.p.Sprite(s.as.fly, p.X, p.Y, sz*(0.25+0.75*flap), sz, (ang+math.Pi/2)*0.35, Col{1, 1, 1, 1})
+}
+
+type power struct {
+	percent  int
+	charging bool
+	ok       bool // false: no battery
+}
+
+func (p power) String() string {
+	if p.charging {
+		return fmt.Sprintf("CHARGING   %d%%", p.percent)
+	}
+	return fmt.Sprintf("BATTERY   %d%%", p.percent)
+}
+
+// facts: weather and battery under the date box.
+func (s *IdleScene) facts(t float64, now time.Time) {
+	var lines []string
+	if cfg.City != "" {
+		if r, _ := weather.get(cfg.City, now); r != nil {
+			lines = append(lines, r.String())
+		}
+	}
+	if cfg.Battery {
+		if s.seen.IsZero() || now.Sub(s.seen) > 20*time.Second {
+			s.power, s.seen = batteryState(), now
+		}
+		if s.power.ok {
+			lines = append(lines, s.power.String())
+		}
+	}
+	u, L := s.u, s.L
+	y := L.Y + 23.5*u
+	if !cfg.Calendar {
+		y = L.Y + 5*u
+	}
+	a := easeOut((t - 0.3) / 0.6)
+	for _, line := range lines {
+		g := s.as.text(line, int(3.3*u))
+		s.text(g, L.X+L.W-5*u-float64(g.M.TW)+0.35*u, y+0.35*u, solid(colDeep, 0.8*a))
+		s.text(g, L.X+L.W-5*u-float64(g.M.TW), y, solid(colWhite, 0.9*a))
+		y += 5 * u
+	}
 }
