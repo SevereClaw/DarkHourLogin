@@ -17,9 +17,6 @@ import (
 	"unsafe"
 )
 
-// version is set by CI: -ldflags "-X main.version=v1.0.N"
-var version = "dev"
-
 const (
 	releasesAPI = "https://api.github.com/repos/SevereClaw/DarkHourLogin/releases/latest"
 	wmUpdate    = WM_APP + 3 // wParam: 1 = update ready, 0 = check result (no update)
@@ -246,6 +243,11 @@ func (a *App) onUpdateMsg(ready bool) {
 		return
 	}
 	a.tryApplyUpdate()
+}
+
+func (a *App) manualUpdateCheck() {
+	upd.manual = true
+	go checkUpdate(a.hwnd)
 }
 
 func (a *App) tryApplyUpdate() {

@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unsafe"
@@ -109,6 +110,19 @@ func enableSaver() bool {
 	return true
 }
 
+func toggleSaver(on bool) {
+	if !on {
+		disableSaver()
+	} else if !enableSaver() {
+		msgBox("Не удалось установить анимированный экран блокировки.", MB_ICONERROR)
+	}
+}
+
+func setSaverTimeout(sec int) {
+	regSetString(desktopKey, "ScreenSaveTimeOut", strconv.Itoa(sec))
+	call(pSystemParametersInfoW, 0x000F /*SPI_SETSCREENSAVETIMEOUT*/, uintptr(sec), 0, 2 /*SPIF_SENDCHANGE*/)
+}
+
 func disableSaver() {
 	if regHas(cfgKey, "Saver") && strings.EqualFold(regGetString(desktopKey, "SCRNSAVE.EXE"), saverPath()) {
 		for _, n := range saverValues {
@@ -202,13 +216,16 @@ func saverMain() {
 	case strings.HasPrefix(arg, "p"):
 		// no preview in the little monitor of the settings dialog
 	default:
-		msgBox("Анимированный экран блокировки DarkHour Login.\n\nВключается и выключается в меню значка DarkHour Login в трее.", MB_ICONINFO)
+		if !openRunning() {
+			msgBox("Анимированный экран блокировки DarkHour Login.\n\nЗапусти DarkHourLogin.exe, чтобы его настроить.", MB_ICONINFO)
+		}
 	}
 }
 
 func runSaver() {
 	setDPIAware()
 	app.saver = true
+	loadSettings()
 	app.inst = call(pGetModuleHandleW, 0)
 	app.tr = newGDIText()
 	registerClass(overlayClass, newOverlayProc())

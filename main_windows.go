@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -20,7 +21,8 @@ const (
 	serializeKey  = `Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize`
 	cfgKey        = `Software\DarkHourLogin`
 	wmTray        = WM_APP + 1
-	wmDemo        = WM_APP + 2
+	wmOpen        = WM_APP + 2 // a second start of the exe: show the launcher
+	wmConfigured  = WM_APP + 5 // first-run setup finished
 	hotkeyLock    = 1
 	cmdDemoLogin  = 1
 	cmdDemoLock   = 2
@@ -32,6 +34,7 @@ const (
 	cmdCheckUpd   = 8
 	cmdAutoUpd    = 9
 	cmdSaver      = 10
+	cmdSettings   = 11
 	frameInterval = time.Second / 60
 )
 
@@ -168,9 +171,10 @@ type App struct {
 	holdSince  time.Time
 	nid        NOTIFYICONDATAW
 	taskbarMsg uint32
-	sndLock    []byte
-	sndLogin   []byte
-	saver      bool // running as the screen saver (DarkHourLogin.scr /s)
+	hotkeyOK   bool
+	rate       float64 // animation speed of the current scene
+	refocus    bool    // the scene covered the active launcher: give the focus back
+	saver      bool    // running as the screen saver (DarkHourLogin.scr /s)
 }
 
 var app App
@@ -204,14 +208,69 @@ func (a *App) prepare() bool {
 func (a *App) info() Info {
 	ox, oy := a.be.Origin()
 	pw, ph := float64(call(pGetSystemMetrics, 0)), float64(call(pGetSystemMetrics, 1))
-	return Info{Now: time.Now(), User: os.Getenv("USERNAME"), Layout: Rect{float64(-ox), float64(-oy), pw, ph}}
+	return Info{Now: time.Now(), User: displayName(), Layout: Rect{float64(-ox), float64(-oy), pw, ph}}
+}
+
+func windowsUser() string { return os.Getenv("USERNAME") }
+
+func displayName() string {
+	if n := strings.TrimSpace(cfg.Name); n != "" {
+		return n
+	}
+	return windowsUser()
+}
+
+func loadSettings() { applySettings(parseSettings(regGetString(cfgKey, "Settings"))) }
+func saveSettings() { regSetString(cfgKey, "Settings", cfg.encode()) }
+
+func (a *App) registerHotkey() {
+	call(pUnregisterHotKey, a.hwnd, hotkeyLock)
+	a.hotkeyOK = cfg.HotKey != 0 &&
+		call(pRegisterHotKey, a.hwnd, hotkeyLock, uintptr(cfg.HotMod)|MOD_NOREPEAT, uintptr(cfg.HotKey)) != 0
+	a.updateTip()
+}
+
+// soundBank keeps the synthesized effects for the current speed and volume.
+type soundBank struct {
+	sync.Mutex
+	speed       int
+	volume      int
+	lockT, logT track
+	lock, login []byte
+	playing     []byte // PlaySound reads it asynchronously: keep it alive
+}
+
+var sounds soundBank
+
+func (b *soundBank) build(speed, volume int) {
+	b.Lock()
+	defer b.Unlock()
+	if b.speed == speed && b.volume == volume {
+		return
+	}
+	if b.speed != speed {
+		b.lockT, b.logT = lockTrack(float64(speed)/100), loginTrack(float64(speed)/100)
+	}
+	b.speed, b.volume = speed, volume
+	b.lock, b.login = wav(b.lockT, float64(volume)/100), wav(b.logT, float64(volume)/100)
+}
+
+func (b *soundBank) rebuild() { go b.build(cfg.Speed, cfg.Volume) }
+
+func (b *soundBank) get(login bool) []byte {
+	b.build(cfg.Speed, cfg.Volume)
+	if login {
+		return b.login
+	}
+	return b.lock
 }
 
 func playSound(b []byte) {
-	if len(b) == 0 || regHas(cfgKey, "Muted") {
+	if len(b) == 0 || cfg.Volume == 0 || regHas(cfgKey, "Muted") {
 		return
 	}
 	call(pPlaySoundW, uintptr(unsafe.Pointer(&b[0])), 0, 0x1|0x2|0x4) // ASYNC|NODEFAULT|MEMORY
+	sounds.playing = b
 }
 
 func stopSound() { call(pPlaySoundW, 0, 0, 0) }
@@ -220,7 +279,11 @@ func (a *App) begin(sc Scene, onDone func(), snd []byte) {
 	if a.scene != nil {
 		a.scene.Release()
 	}
-	a.scene, a.onDone, a.st = sc, onDone, stPlaying
+	a.scene, a.onDone, a.st, a.rate = sc, onDone, stPlaying, cfg.speed()
+	if a.saver {
+		a.rate = 1
+	}
+	a.refocus = a.refocus || launcher.active
 	sc.Render(0)
 	a.be.Present()
 	a.be.Show()
@@ -232,7 +295,7 @@ func (a *App) playLogin() {
 	if !a.prepare() {
 		return
 	}
-	a.begin(NewLoginScene(a.be, a.tr, a.info()), a.finish, a.sndLogin)
+	a.begin(NewLoginScene(a.be, a.tr, a.info()), a.finish, sounds.get(true))
 }
 
 func (a *App) playLock() {
@@ -244,7 +307,7 @@ func (a *App) playLock() {
 		if !lockNow() {
 			a.finish()
 		}
-	}, a.sndLock)
+	}, sounds.get(false))
 }
 
 // coverForLock puts an opaque sky over the desktop so it is already in
@@ -269,6 +332,10 @@ func (a *App) finish() {
 	}
 	a.st, a.scene, a.onDone = stIdle, nil, nil
 	a.be.Hide()
+	if a.refocus {
+		a.refocus = false
+		call(pSetForegroundWindow, launcher.hwnd)
+	}
 	if upd.pending {
 		a.tryApplyUpdate()
 	}
@@ -298,7 +365,7 @@ func (a *App) tick() {
 	switch a.st {
 	case stPlaying:
 		frame := time.Now()
-		done := a.scene.Render(time.Since(a.start).Seconds())
+		done := a.scene.Render(time.Since(a.start).Seconds() * a.rate)
 		a.be.Present()
 		if done {
 			if cb := a.onDone; cb != nil {
@@ -354,9 +421,25 @@ func (a *App) addTray() {
 	a.nid = NOTIFYICONDATAW{HWnd: a.hwnd, UID: 1, UFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP, UCallbackMessage: wmTray}
 	a.nid.CbSize = uint32(unsafe.Sizeof(a.nid))
 	a.nid.HIcon = makeIcon()
-	tip, _ := syscall.UTF16FromString("DarkHour Login — Ctrl+Alt+L: блокировка")
-	copy(a.nid.SzTip[:len(a.nid.SzTip)-1], tip)
+	a.setTip()
 	call(pShellNotifyIconW, NIM_ADD, uintptr(unsafe.Pointer(&a.nid)))
+}
+
+func (a *App) setTip() {
+	s := "DarkHour Login"
+	if a.hotkeyOK {
+		s += " — " + hotkeyName(cfg.HotMod, cfg.HotKey) + ": блокировка"
+	}
+	tip, _ := syscall.UTF16FromString(s)
+	clear(a.nid.SzTip[:])
+	copy(a.nid.SzTip[:len(a.nid.SzTip)-1], tip)
+}
+
+func (a *App) updateTip() {
+	if a.nid.HWnd != 0 {
+		a.setTip()
+		call(pShellNotifyIconW, NIM_MODIFY, uintptr(unsafe.Pointer(&a.nid)))
+	}
 }
 
 func (a *App) showMenu() {
@@ -365,8 +448,14 @@ func (a *App) showMenu() {
 	add := func(flags, id uintptr, text string) {
 		call(pAppendMenuW, m, flags, id, uintptr(unsafe.Pointer(u16(text))))
 	}
+	add(MF_STRING, cmdSettings, "Настройки…")
+	add(MF_SEPARATOR, 0, "")
 	add(MF_STRING, cmdDemoLogin, "Показать анимацию входа")
-	add(MF_STRING, cmdDemoLock, "Заблокировать с анимацией\tCtrl+Alt+L")
+	lock := "Заблокировать с анимацией"
+	if a.hotkeyOK {
+		lock += "\t" + hotkeyName(cfg.HotMod, cfg.HotKey)
+	}
+	add(MF_STRING, cmdDemoLock, lock)
 	add(MF_SEPARATOR, 0, "")
 	add(MF_STRING, cmdWallpaper, "Сделать обои для экрана блокировки…")
 	auto := uintptr(MF_STRING)
@@ -404,7 +493,10 @@ func (a *App) showMenu() {
 	call(pSetForegroundWindow, a.hwnd)
 	cmd := call(pTrackPopupMenu, m, TPM_RETURNCMD|TPM_RIGHTBUTTON, uintptr(pt.X), uintptr(pt.Y), 0, a.hwnd, 0)
 	call(pPostMessageW, a.hwnd, WM_NULL, 0, 0)
+	defer launcher.refresh()
 	switch cmd {
+	case cmdSettings:
+		launcher.open()
 	case cmdDemoLogin:
 		a.playLogin()
 	case cmdDemoLock:
@@ -412,37 +504,18 @@ func (a *App) showMenu() {
 	case cmdWallpaper:
 		a.saveWallpaper()
 	case cmdAutostart:
-		go setAutostart(!autostartEnabled(), true)
+		launcher.SetAutostart(!launcher.Autostart())
 	case cmdSaver:
-		if saverEnabled() {
-			disableSaver()
-		} else if !enableSaver() {
-			msgBox("Не удалось установить анимированный экран блокировки.", MB_ICONERROR)
-		}
+		toggleSaver(!saverEnabled())
 	case cmdCheckUpd:
-		upd.manual = true
-		go checkUpdate(a.hwnd)
+		a.manualUpdateCheck()
 	case cmdAutoUpd:
-		if autoUpdateEnabled() {
-			regSetString(cfgKey, "NoAutoUpdate", "1")
-		} else {
-			regDelete(cfgKey, "NoAutoUpdate")
-			go checkUpdate(a.hwnd)
-		}
+		launcher.SetAutoUpdate(!autoUpdateEnabled())
 	case cmdSound:
-		if regHas(cfgKey, "Muted") {
-			regDelete(cfgKey, "Muted")
-		} else {
-			regSetString(cfgKey, "Muted", "1")
-		}
+		launcher.SetMuted(!launcher.Muted())
 	case cmdCPU:
 		if a.st == stIdle {
-			if regHas(cfgKey, "ForceCPU") {
-				regDelete(cfgKey, "ForceCPU")
-			} else {
-				regSetString(cfgKey, "ForceCPU", "1")
-			}
-			a.pickBackend()
+			launcher.SetForceCPU(!launcher.ForceCPU())
 			a.playLogin()
 		}
 	case cmdExit:
@@ -460,7 +533,7 @@ func (a *App) saveWallpaper() {
 	info := Info{Now: time.Now(), Layout: Rect{0, 0, float64(w), float64(h)}}
 	c := NewBackdrop(w, h, info.Layout, info.Now).bg
 	u := float64(h) / 100
-	ghost := a.tr.Mask("MEMENTO MORI", int(26*u), true)
+	ghost := a.tr.Mask(cfg.ghost(), int(26*u), true)
 	c.Text(ghost, float64(w)*0.95-float64(ghost.TW), 30*u, colCyan, 0.05)
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for i, p := range c.Pix {
@@ -574,11 +647,19 @@ func mainProc(hwnd, msg, wp, lp uintptr) uintptr {
 		case WTS_SESSION_LOCK:
 			boot.waiting = false
 			app.locked = true
-			app.coverForLock()
+			if cfg.OnUnlock {
+				app.coverForLock()
+			} else if app.st != stIdle {
+				app.finish()
+			}
 		case WTS_SESSION_UNLOCK:
 			boot.waiting = false
 			app.locked = false
-			app.playLogin()
+			if cfg.OnUnlock {
+				app.playLogin()
+			} else if app.st != stIdle {
+				app.finish()
+			}
 		}
 		return 0
 	case WM_HOTKEY:
@@ -591,7 +672,7 @@ func mainProc(hwnd, msg, wp, lp uintptr) uintptr {
 		case WM_RBUTTONUP, WM_CONTEXTMENU:
 			app.showMenu()
 		case WM_LBUTTONDBLCLK:
-			app.playLogin()
+			launcher.open()
 		}
 		return 0
 	case WM_TIMER:
@@ -599,8 +680,11 @@ func mainProc(hwnd, msg, wp, lp uintptr) uintptr {
 			app.bootTick()
 		}
 		return 0
-	case wmDemo:
-		app.playLogin()
+	case wmOpen:
+		launcher.open()
+		return 0
+	case wmConfigured:
+		launcher.refresh()
 		return 0
 	case wmUpdate:
 		app.onUpdateMsg(wp == 1)
@@ -655,6 +739,16 @@ func setDPIAware() {
 
 func newOverlayProc() uintptr { return syscall.NewCallback(overlayProc) }
 
+// openRunning asks the running program to show its launcher.
+func openRunning() bool {
+	h := call(pFindWindowW, uintptr(unsafe.Pointer(u16(mainClass))), 0)
+	if h == 0 {
+		return false
+	}
+	call(pAllowSetForegroundWindow, uintptr(0xFFFFFFFF) /*ASFW_ANY*/)
+	return call(pPostMessageW, h, wmOpen, 0, 0) != 0
+}
+
 func main() {
 	if isSaverExe() {
 		saverMain()
@@ -689,13 +783,12 @@ func main() {
 		if isBoot {
 			return // already running (e.g. started by both task and Run key)
 		}
-		if h := call(pFindWindowW, uintptr(unsafe.Pointer(u16(mainClass))), 0); h != 0 {
-			call(pPostMessageW, h, wmDemo, 0, 0)
-		}
+		openRunning()
 		return
 	}
 
 	setDPIAware()
+	loadSettings()
 
 	app.inst = call(pGetModuleHandleW, 0)
 	app.tr = newGDIText()
@@ -715,28 +808,28 @@ func main() {
 
 	app.taskbarMsg = uint32(call(pRegisterWindowMessageW, uintptr(unsafe.Pointer(u16("TaskbarCreated")))))
 	call(pWTSRegisterSessionNotification, app.hwnd, 0)
-	if call(pRegisterHotKey, app.hwnd, hotkeyLock, MOD_CONTROL|MOD_ALT|MOD_NOREPEAT, 'L') == 0 {
-		// hotkey taken by another app; tray menu still works
-	}
+	app.registerHotkey()
 	app.addTray()
-	app.sndLock = wav(lockTrack(), 0.8)
-	app.sndLogin = wav(loginTrack(), 0.8)
+	sounds.build(cfg.Speed, cfg.Volume)
 	app.pickBackend()
 
 	go cleanupOldExe()
 	go func() {
 		configureAutostart(isBoot)
 		configureSaver()
+		call(pPostMessageW, app.hwnd, wmConfigured, 0, 0)
 	}()
 	startUpdateLoop(app.hwnd)
 	if updatedTo != "" {
 		app.balloon("DarkHour Login", "Обновлено до "+updatedTo)
+	} else if isBoot && !cfg.OnBoot {
+		// sit in the tray
 	} else if isBoot {
 		// Windows sign-in: we start while "Welcome" is still shown, so wait
 		// for the desktop under a cover and play the entry right as it appears
 		app.startBootWait()
 	} else {
-		app.playLogin()
+		launcher.open()
 	}
 
 	messageLoop()
@@ -750,6 +843,9 @@ func messageLoop() {
 			for call(pPeekMessageW, uintptr(unsafe.Pointer(&msg)), 0, 0, 0, PM_REMOVE) != 0 {
 				if msg.Message == WM_QUIT {
 					return
+				}
+				if launcher.filter(&msg) {
+					continue
 				}
 				call(pTranslateMessage, uintptr(unsafe.Pointer(&msg)))
 				call(pDispatchMessageW, uintptr(unsafe.Pointer(&msg)))
@@ -767,6 +863,9 @@ func messageLoop() {
 		r := int32(call(pGetMessageW, uintptr(unsafe.Pointer(&msg)), 0, 0, 0))
 		if r <= 0 {
 			return
+		}
+		if launcher.filter(&msg) {
+			continue
 		}
 		call(pTranslateMessage, uintptr(unsafe.Pointer(&msg)))
 		call(pDispatchMessageW, uintptr(unsafe.Pointer(&msg)))
