@@ -140,6 +140,10 @@ func main() {
 		launcherPreview(tr, dir)
 		return
 	}
+	if len(os.Args) > 3 && os.Args[3] == "reveal" {
+		revealPreview(r, tr, info, out, desk, dir)
+		return
+	}
 	var total time.Duration
 	lock := NewLockScene(r, tr, info)
 	for t := 0.0; ; t += 1 / fps {
@@ -172,7 +176,7 @@ func main() {
 	}
 	fmt.Println("frames", n, "avg soft ms", total.Milliseconds()/int64(n))
 	// soundtrack aligned with frames
-	lt, gt := lockTrack(1), loginTrack(1)
+	lt, gt := lockTrack(1), loginTrack(1, animShatter)
 	mix := newTrack(float64(n)/fps + 1)
 	mix.add(0, lt, 1)
 	mix.add(float64(lockFrames)/fps, gt, 1)
@@ -206,7 +210,14 @@ func (h *demoHost) UserName() string                         { return "Makoto" }
 func (h *demoHost) CaptureHotkey(bool)                       {}
 func (h *demoHost) HotkeyOK() bool                           { return true }
 func (h *demoHost) EditText(Rect, int, string, func(string)) {}
+func (h *demoHost) PickFile(_, _, _ string) string           { return "" }
+func (h *demoHost) Copy(string) bool                         { return true }
+func (h *demoHost) Paste() string                            { return "" }
+func (h *demoHost) Profiles() string                         { return "" }
+func (h *demoHost) SaveProfiles(string)                      {}
 func (h *demoHost) EndEdit()                                 {}
+
+func batteryState() power { return power{percent: 80, ok: true} }
 
 // launcherPreview saves a picture of every launcher page.
 func launcherPreview(tr TextRenderer, dir string) {
@@ -215,15 +226,31 @@ func launcherPreview(tr TextRenderer, dir string) {
 	l := NewLauncher(&demoHost{autostart: true, saver: true, update: true}, tr)
 	l.Resize(c, 1)
 	for i := range pageNames {
-		applySettings(defaultSettings())
-		if i > 0 {
-			applySettings(Settings{Hue: themes[i].hue, Sat: themes[i].sat, Calendar: true, Speed: 100, Shards: 1, Butterfly: true, Motes: true,
-				IdleClock: true, Volume: 80, HotMod: 3, HotKey: 'L', LoginTitle: "С возвращением, командир"})
-			l.bg = nil
-		}
 		l.setPage(i)
 		l.pv.since = time.Now().Add(-1200 * time.Millisecond)
 		l.Frame()
 		save(c, desk, filepath.Join(dir, fmt.Sprintf("launcher%d.png", i)))
+	}
+}
+
+// revealPreview saves key frames of every way to open the desktop.
+func revealPreview(r Renderer, tr TextRenderer, info Info, out *Canvas, desk []uint32, dir string) {
+	for anim := animShatter; anim < animRandom; anim++ {
+		c := defaultSettings()
+		c.LoginAnim = anim
+		applySettings(c)
+		sc := NewLoginScene(r, tr, info)
+		for i, t := range []float64{1.45, 1.7, 1.95, 2.2, 2.5, 2.8} {
+			sc.Render(t)
+			save(out, desk, filepath.Join(dir, fmt.Sprintf("reveal%d_%d.png", anim, i)))
+		}
+		t, worst := loginShatter, time.Duration(0)
+		for done := false; !done; t += 1.0 / 60 {
+			st := time.Now()
+			done = sc.Render(t)
+			worst = max(worst, time.Since(st))
+		}
+		fmt.Printf("anim %d ends at %.2f s, slowest frame %v\n", anim, t, worst)
+		sc.Release()
 	}
 }

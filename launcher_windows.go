@@ -35,6 +35,19 @@ var (
 	pBitBlt                   = gdi32.NewProc("BitBlt")
 	pSetBkColor               = gdi32.NewProc("SetBkColor")
 	pCreateSolidBrush         = gdi32.NewProc("CreateSolidBrush")
+	pOpenClipboard            = user32.NewProc("OpenClipboard")
+	pCloseClipboard           = user32.NewProc("CloseClipboard")
+	pEmptyClipboard           = user32.NewProc("EmptyClipboard")
+	pSetClipboardData         = user32.NewProc("SetClipboardData")
+	pGetClipboardData         = user32.NewProc("GetClipboardData")
+	pGlobalAlloc              = kernel32.NewProc("GlobalAlloc")
+	pGlobalLock               = kernel32.NewProc("GlobalLock")
+	pGlobalUnlock             = kernel32.NewProc("GlobalUnlock")
+	pGlobalSize               = kernel32.NewProc("GlobalSize")
+	pGlobalFree               = kernel32.NewProc("GlobalFree")
+	pRtlMoveMemory            = kernel32.NewProc("RtlMoveMemory")
+	pGetSystemPowerStatus     = kernel32.NewProc("GetSystemPowerStatus")
+	pGetOpenFileNameW         = syscall.NewLazyDLL("comdlg32.dll").NewProc("GetOpenFileNameW")
 	pDwmSetWindowAttribute    = dwmapi.NewProc("DwmSetWindowAttribute")
 )
 
@@ -336,6 +349,8 @@ func (w *LauncherWindow) key(vk uint32) bool {
 		w.ui.Key(keyRight)
 	case 0x0D, 0x20:
 		w.ui.Key(keyEnter)
+	case 0x2E:
+		w.ui.Key(keyDelete)
 	case 0x1B:
 		w.close()
 	default:
@@ -498,4 +513,97 @@ func (w *LauncherWindow) CaptureHotkey(on bool) {
 	} else {
 		app.registerHotkey()
 	}
+}
+
+func (w *LauncherWindow) Profiles() string      { return regGetString(cfgKey, "Profiles") }
+func (w *LauncherWindow) SaveProfiles(s string) { regSetString(cfgKey, "Profiles", s) }
+
+type openFileName struct {
+	Size                      uint32
+	Owner, Instance           uintptr
+	Filter, CustomFilter      *uint16
+	MaxCustFilter, FilterIdx  uint32
+	File                      *uint16
+	MaxFile                   uint32
+	FileTitle                 *uint16
+	MaxFileTitle              uint32
+	InitialDir, Title         *uint16
+	Flags                     uint32
+	FileOffset, FileExtension uint16
+	DefExt                    *uint16
+	CustData, Hook            uintptr
+	TemplateName              *uint16
+	Reserved                  uintptr
+	Reserved2, FlagsEx        uint32
+}
+
+func (w *LauncherWindow) PickFile(title, filter, pattern string) string {
+	call(pReleaseCapture)
+	var flt []uint16 // pairs separated by NUL, ending with two
+	for _, s := range []string{filter, pattern} {
+		u, _ := syscall.UTF16FromString(s)
+		flt = append(flt, u...)
+	}
+	flt = append(flt, 0)
+	buf := make([]uint16, 4096)
+	ofn := openFileName{Owner: w.hwnd, Filter: &flt[0], FilterIdx: 1, File: &buf[0], MaxFile: uint32(len(buf)), Title: u16(title),
+		Flags: 0x80000 | 0x1000 | 0x800 | 0x8 | 0x4} // EXPLORER|FILEMUSTEXIST|PATHMUSTEXIST|NOCHANGEDIR|HIDEREADONLY
+	ofn.Size = uint32(unsafe.Sizeof(ofn))
+	if call(pGetOpenFileNameW, uintptr(unsafe.Pointer(&ofn))) == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf)
+}
+
+const cfUnicodeText = 13
+
+func (w *LauncherWindow) Copy(text string) bool {
+	if call(pOpenClipboard, w.hwnd) == 0 {
+		return false
+	}
+	defer call(pCloseClipboard)
+	u, _ := syscall.UTF16FromString(text)
+	size := uintptr(len(u) * 2)
+	h := call(pGlobalAlloc, 2 /*GMEM_MOVEABLE*/, size)
+	if h == 0 {
+		return false
+	}
+	call(pRtlMoveMemory, call(pGlobalLock, h), uintptr(unsafe.Pointer(&u[0])), size)
+	call(pGlobalUnlock, h)
+	call(pEmptyClipboard)
+	if call(pSetClipboardData, cfUnicodeText, h) == 0 {
+		call(pGlobalFree, h) // still ours when the clipboard refused it
+		return false
+	}
+	return true
+}
+
+func (w *LauncherWindow) Paste() string {
+	if call(pOpenClipboard, w.hwnd) == 0 {
+		return ""
+	}
+	defer call(pCloseClipboard)
+	h := call(pGetClipboardData, cfUnicodeText)
+	if h == 0 {
+		return ""
+	}
+	p := call(pGlobalLock, h)
+	if p == 0 {
+		return ""
+	}
+	defer call(pGlobalUnlock, h)
+	buf := make([]uint16, min(call(pGlobalSize, h)/2, 1<<16)+1)
+	call(pRtlMoveMemory, uintptr(unsafe.Pointer(&buf[0])), p, uintptr(len(buf)-1)*2)
+	return syscall.UTF16ToString(buf)
+}
+
+func batteryState() power {
+	var st struct {
+		AC, Flag, Percent, Saver byte
+		Life, FullLife           uint32
+	}
+	if call(pGetSystemPowerStatus, uintptr(unsafe.Pointer(&st))) == 0 || st.Flag == 255 || st.Flag&128 != 0 || st.Percent > 100 {
+		return power{}
+	}
+	return power{percent: int(st.Percent), charging: st.AC == 1 && st.Percent < 100, ok: true}
 }

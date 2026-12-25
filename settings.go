@@ -17,6 +17,10 @@ type Settings struct {
 	Hue int // accent hue, 0..359
 	Sat int // colour strength, percent
 
+	AutoTheme bool   // colours follow the time of day instead
+	Image     string // own background, a file in mediaDir
+	Dim       int    // how much to darken it, percent
+
 	FullMoon bool
 	Calendar bool
 
@@ -26,6 +30,7 @@ type Settings struct {
 	Ghost      string
 	Midnight   bool // "THE DARK HOUR" between 00:00 and 01:00
 
+	LoginAnim int // anim*
 	Speed     int // percent
 	Shards    int // 0 few, 1 normal, 2 many
 	Butterfly bool
@@ -37,12 +42,25 @@ type Settings struct {
 	Clock12   bool
 	IdleClock bool
 	IdleHint  bool
+	Battery   bool
+	City      string // weather, empty = off
 
-	Volume int // percent
+	Volume     int    // percent
+	LoginSound string // own sounds, files in mediaDir
+	LockSound  string
 
 	HotMod uint32 // MOD_* flags
 	HotKey uint32 // virtual key, 0 = off
 }
+
+// ways the login scene opens the desktop
+const (
+	animShatter = iota
+	animButterflies
+	animWave
+	animBlades
+	animRandom
+)
 
 const (
 	baseHue = 198 // hue of the original cyan accent
@@ -51,7 +69,7 @@ const (
 
 func defaultSettings() Settings {
 	return Settings{
-		Hue: baseHue, Sat: 100,
+		Hue: baseHue, Sat: 100, Dim: 30,
 		Calendar: true, Midnight: true,
 		Speed: 100, Shards: 1, Butterfly: true, Motes: true, Flashes: true,
 		OnBoot: true, OnUnlock: true,
@@ -81,7 +99,11 @@ func (c *Settings) normalize() {
 	c.Speed = min(max(c.Speed, 50), 200)
 	c.Shards = min(max(c.Shards, 0), 2)
 	c.Volume = min(max(c.Volume, 0), 100)
-	for _, s := range []*string{&c.Name, &c.LoginTitle, &c.LockTitle, &c.Ghost} {
+	c.Dim = min(max(c.Dim, 0), 80)
+	c.LoginAnim = min(max(c.LoginAnim, 0), animRandom)
+	c.Image = cleanMedia(c.Image, "bg-")
+	c.LoginSound, c.LockSound = cleanMedia(c.LoginSound, "snd-"), cleanMedia(c.LockSound, "snd-")
+	for _, s := range []*string{&c.Name, &c.LoginTitle, &c.LockTitle, &c.Ghost, &c.City} {
 		*s = cleanText(*s)
 	}
 }
@@ -143,6 +165,10 @@ var (
 	cfg = defaultSettings()
 
 	colWhite, colCyan, colDeep, colPale RGB
+
+	// the palette in use; palGen changes with it, so running scenes and the
+	// launcher know when to rebuild
+	palHue, palSat, palGen int
 )
 
 func init() { applySettings(cfg) }
@@ -150,6 +176,41 @@ func init() { applySettings(cfg) }
 // applySettings makes c current. UI thread only: scenes read cfg while drawing.
 func applySettings(c Settings) {
 	cfg = c
+	palGen = 0
+	refreshPalette(time.Now())
+}
+
+// autoTheme is the hour's palette: green Dark Hour at midnight, violet
+// night, rose dawn, the original blue by day, golden sunset, indigo evening.
+func autoTheme(now time.Time) (hue, sat int) {
+	switch h := now.Hour(); {
+	case h == 0:
+		return 140, 85
+	case h < 5:
+		return 268, 80
+	case h < 8:
+		return 328, 85
+	case h < 17:
+		return baseHue, 100
+	case h < 20:
+		return 32, 95
+	default:
+		return 226, 95
+	}
+}
+
+var palStamp int
+
+func refreshPalette(now time.Time) {
+	h, s := cfg.Hue, cfg.Sat
+	if cfg.AutoTheme {
+		h, s = autoTheme(now)
+	}
+	if palGen != 0 && h == palHue && s == palSat {
+		return
+	}
+	palStamp++
+	palHue, palSat, palGen = h, s, palStamp
 	colWhite = RGB{240, 248, 255}
 	colCyan = tint(RGB{70, 200, 255})
 	colDeep = tint(RGB{4, 16, 58})
@@ -158,7 +219,7 @@ func applySettings(c Settings) {
 }
 
 // tint moves a colour of the original blue design to the user's palette.
-func tint(c RGB) RGB { return tintTo(c, cfg.Hue, cfg.Sat) }
+func tint(c RGB) RGB { return tintTo(c, palHue, palSat) }
 
 func tintTo(c RGB, hue, sat int) RGB {
 	if hue == baseHue && sat == 100 {

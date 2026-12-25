@@ -213,7 +213,7 @@ func lockTrack(speed float64) track {
 	return reverb(t.track, 0.28)
 }
 
-func loginTrack(speed float64) track {
+func loginTrack(speed float64, anim int) track {
 	rng := rand.New(rand.NewSource(2))
 	t := newScore(1.6, 2.0, speed)
 	t.add(0, pad(1.5/speed, 0.5/speed, 0.25, 220, 261.63, 329.63, 493.88), 0.22)
@@ -224,6 +224,21 @@ func loginTrack(speed float64) track {
 		t.add(at, ping(3000+rng.Float64()*5000, 0.08+rng.Float64()*0.1), 0.05)
 	}
 	t.add(0.85, whoosh(rng, 0.55/speed, 400, 5000), 0.3) // rising tension
+	switch anim {
+	case animButterflies:
+		swarmSound(t, rng)
+	case animWave:
+		waveSound(t, rng)
+	case animBlades:
+		bladesSound(t, rng)
+	default:
+		glassSound(t, rng)
+	}
+	t.add(1.6, pad(1.9, 0.6, 1.0, 440, 659.25, 987.77), 0.08)
+	return reverb(t.track, 0.3)
+}
+
+func glassSound(t score, rng *rand.Rand) {
 	t.add(1.35, noiseBurst(rng, 0.05, 2500, 120), 0.6)
 	for i := 0; i < 25; i++ { // crackle
 		t.add(1.35+rng.Float64()*0.15, noiseBurst(rng, 0.01, 4000, 400), 0.25)
@@ -235,35 +250,67 @@ func loginTrack(speed float64) track {
 		at := 1.5 + math.Pow(rng.Float64(), 2)*1.4
 		t.add(at, ping(2500+rng.Float64()*7000, 0.05+rng.Float64()*0.2), 0.09*(1-(at-1.5)/1.6))
 	}
-	t.add(1.6, pad(1.9, 0.6, 1.0, 440, 659.25, 987.77), 0.08)
-	return reverb(t.track, 0.3)
 }
 
-// wav encodes a mono 16-bit WAV normalized to peak.
+func swarmSound(t score, rng *rand.Rand) {
+	t.add(1.35, bell(2, 1318.5), 0.3)
+	t.add(1.45, whoosh(rng, 1.3, 900, 3800), 0.25)
+	for i := 0; i < 70; i++ { // wings
+		t.add(1.5+rng.Float64()*1.3, whoosh(rng, 0.05+rng.Float64()*0.06, 1800, 900), 0.12)
+	}
+	for i := 0; i < 90; i++ { // rising sparkles
+		k := rng.Float64()
+		t.add(1.45+k*1.4, ping(2200+4500*k+rng.Float64()*1200, 0.1+rng.Float64()*0.2), 0.07)
+	}
+}
+
+func waveSound(t score, rng *rand.Rand) {
+	t.add(1.35, thump(0.7, 80, 34), 0.45)
+	t.add(1.4, whoosh(rng, 1.9, 260, 900), 0.7)
+	t.add(1.55, whoosh(rng, 1.7, 900, 3200), 0.4)
+	for i := 0; i < 60; i++ { // drops
+		t.add(1.7+rng.Float64()*1.4, ping(700+rng.Float64()*1600, 0.05+rng.Float64()*0.07), 0.06)
+	}
+}
+
+func bladesSound(t score, rng *rand.Rand) {
+	t.add(1.35, shing(1.2, 1660), 0.35)
+	t.add(1.5, thump(0.6, 120, 42), 0.6)
+	for i := 0; i < 5; i++ {
+		t.add(1.5+float64(i)*0.055, whoosh(rng, 0.55, 700, 4200), 0.4)
+	}
+	t.add(2.1, noiseBurst(rng, 0.3, 6000, 18), 0.15)
+}
+
+// wav encodes a mono track, normalized to peak.
 func wav(x track, peak float64) []byte {
 	m := 1e-9
 	for _, v := range x {
 		m = math.Max(m, math.Abs(v))
 	}
-	k := peak / m
+	return encodeWAV(x, sampleRate, 1, peak/m)
+}
+
+// encodeWAV writes 16-bit samples scaled by k with a short fade at the end.
+func encodeWAV(x []float64, rate, channels int, k float64) []byte {
 	data := make([]byte, 44+len(x)*2)
 	copy(data, "RIFF")
 	binary.LittleEndian.PutUint32(data[4:], uint32(36+len(x)*2))
 	copy(data[8:], "WAVEfmt ")
 	binary.LittleEndian.PutUint32(data[16:], 16)
 	binary.LittleEndian.PutUint16(data[20:], 1)
-	binary.LittleEndian.PutUint16(data[22:], 1)
-	binary.LittleEndian.PutUint32(data[24:], sampleRate)
-	binary.LittleEndian.PutUint32(data[28:], sampleRate*2)
-	binary.LittleEndian.PutUint16(data[32:], 2)
+	binary.LittleEndian.PutUint16(data[22:], uint16(channels))
+	binary.LittleEndian.PutUint32(data[24:], uint32(rate))
+	binary.LittleEndian.PutUint32(data[28:], uint32(rate*channels*2))
+	binary.LittleEndian.PutUint16(data[32:], uint16(channels*2))
 	binary.LittleEndian.PutUint16(data[34:], 16)
 	copy(data[36:], "data")
 	binary.LittleEndian.PutUint32(data[40:], uint32(len(x)*2))
+	fade := int(0.02*float64(rate)) * channels
 	for i, v := range x {
 		s := v * k
-		// fade the last 20 ms
-		if r := len(x) - i; r < n(0.02) {
-			s *= float64(r) / float64(n(0.02))
+		if r := len(x) - i; r < fade {
+			s *= float64(r) / float64(fade)
 		}
 		binary.LittleEndian.PutUint16(data[44+i*2:], uint16(int16(math.Max(-1, math.Min(1, s))*32767)))
 	}

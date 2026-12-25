@@ -184,11 +184,13 @@ type stage struct {
 	// noClock leaves HH:MM out of the date box (the idle screen draws its
 	// own big clock; this also keeps the glyph cache from growing)
 	noClock bool
+	photo   bool // own picture: no moon and sea on top of it
 }
 
 func newStage(r Renderer, tr TextRenderer, info Info) *stage {
+	refreshPalette(info.Now)
 	W, H := r.Size()
-	st := &stage{info: info, r: r, L: info.Layout, u: info.Layout.H / 100, W: float64(W), H: float64(H)}
+	st := &stage{info: info, r: r, photo: userPhoto() != nil, L: info.Layout, u: info.Layout.H / 100, W: float64(W), H: float64(H)}
 	st.as = newAssets(r, tr, info)
 	st.p = &Painter{r: r}
 	st.bd = backdropGeom(info.Layout, info.Now)
@@ -200,6 +202,9 @@ func (s *stage) backdrop() {
 }
 
 func (s *stage) water(t float64) {
+	if s.photo {
+		return
+	}
 	bottom := math.Max(s.H, s.L.Y+s.L.H)
 	hz := s.bd.horizon
 	u := s.u
@@ -252,7 +257,7 @@ func (s *stage) motes(t float64) {
 }
 
 func (s *stage) moonPulse(k float64) {
-	if k <= 0 {
+	if k <= 0 || s.photo {
 		return
 	}
 	r := s.bd.mr * (3 + 1.5*k)
@@ -391,8 +396,8 @@ type LoginScene struct {
 	dust   []dust
 	screen Texture
 	impact Vec
-	maxD   float64
 	start  Vec // butterfly start
+	anim   int
 }
 
 func NewLoginScene(r Renderer, tr TextRenderer, info Info) *LoginScene {
@@ -400,7 +405,12 @@ func NewLoginScene(r Renderer, tr TextRenderer, info Info) *LoginScene {
 	L := info.Layout
 	s.impact = Vec{L.X + L.W*0.5, L.Y + L.H*0.46}
 	s.start = Vec{L.X - L.W*0.05, L.Y + L.H*0.95}
-	s.makeShards()
+	if s.anim = cfg.LoginAnim; s.anim >= animRandom {
+		s.anim = rand.Intn(animRandom)
+	}
+	if s.anim == animShatter {
+		s.makeShards()
+	}
 	return s
 }
 
@@ -431,7 +441,7 @@ func (s *LoginScene) makeShards() {
 		grid[i].X += (s.impact.X - grid[i].X) * k
 		grid[i].Y += (s.impact.Y - grid[i].Y) * k
 	}
-	s.maxD = math.Hypot(s.W, s.H) / 2
+	maxD := s.maxD()
 	H := s.L.H
 	add := func(a, b, c Vec) {
 		sh := shard{v: [3]Vec{a, b, c}}
@@ -441,12 +451,12 @@ func (s *LoginScene) makeShards() {
 		if d < 1 {
 			dx, dy, d = 0, -1, 1
 		}
-		speed := (0.25 + rng.Float64()*0.6) * H * (1.3 - 0.6*math.Min(1, d/s.maxD))
+		speed := (0.25 + rng.Float64()*0.6) * H * (1.3 - 0.6*math.Min(1, d/maxD))
 		sh.vel = Vec{dx/d*speed + (rng.Float64()-0.5)*0.15*H, dy/d*speed - rng.Float64()*0.35*H}
 		sh.w = (rng.Float64() - 0.5) * 6
 		sh.tiltAx = rng.Float64() * math.Pi
 		sh.tilt = (2 + rng.Float64()*6) * (1 - 2*float64(rng.Intn(2)))
-		sh.delay = math.Min(1, d/s.maxD) * 0.28
+		sh.delay = math.Min(1, d/maxD) * 0.28
 		s.shards = append(s.shards, sh)
 	}
 	for j := 0; j < rows; j++ {
@@ -561,7 +571,10 @@ func (s *LoginScene) Render(t float64) bool {
 		s.composeSource(t)
 		s.butterfly(t)
 		if t >= loginImpact {
-			s.cracks(t - loginImpact)
+			if s.anim == animShatter {
+				s.cracks(t - loginImpact)
+			}
+			s.impactGlow(t - loginImpact)
 		}
 		s.p.Flush()
 		return false
@@ -575,13 +588,24 @@ func (s *LoginScene) Render(t float64) bool {
 		s.screen = r.CopyScreen()
 	}
 	r.Clear()
-	done := s.shatter(ts)
+	done := false
+	switch s.anim {
+	case animButterflies:
+		done = s.swarm(ts)
+	case animWave:
+		done = s.wave(ts)
+	case animBlades:
+		done = s.blades(ts)
+	default:
+		done = s.shatter(ts)
+	}
 	s.p.Flush()
 	return done
 }
 
 func (s *LoginScene) cracks(tc float64) {
-	R := s.maxD * easeOut(tc/0.15) * 1.1
+	maxD := s.maxD()
+	R := maxD * easeOut(tc/0.15) * 1.1
 	lw := math.Max(1.2, 0.25*s.u)
 	for i := range s.shards {
 		sh := &s.shards[i]
@@ -592,15 +616,17 @@ func (s *LoginScene) cracks(tc float64) {
 			if d > R {
 				continue
 			}
-			k := 1 - d/(s.maxD*1.2)
+			k := 1 - d/(maxD*1.2)
 			s.p.Line(a, b, lw*3, light(colCyan, 0.35*k))
 			s.p.Line(a, b, lw, solid(colWhite, 0.9))
 		}
 	}
+}
+
+func (s *LoginScene) impactGlow(tc float64) {
 	if !cfg.Flashes {
 		return
 	}
-	// impact glow
 	g := clamp01(1 - tc/0.3)
 	s.p.Sprite(s.as.glow, s.impact.X, s.impact.Y, 40*s.u, 40*s.u, 0, light(colWhite, 0.9*g))
 }

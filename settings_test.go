@@ -73,6 +73,7 @@ type stubHost struct{ Host }
 
 func (stubHost) Save()              {}
 func (stubHost) EndEdit()           {}
+func (stubHost) Profiles() string   { return "" }
 func (stubHost) CaptureHotkey(bool) {}
 
 func TestHotkeyCapture(t *testing.T) {
