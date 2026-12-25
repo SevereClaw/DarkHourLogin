@@ -28,11 +28,26 @@ type Assets struct {
 	owned []Texture
 }
 
+type bgKey struct {
+	w, h int
+	l    Rect
+}
+
+type bgEntry struct {
+	at time.Time
+	c  *Canvas
+}
+
+// one entry for the screen and one for the launcher preview
 var bgCache struct {
 	sync.Mutex
-	w, h int
-	at   time.Time
-	c    *Canvas
+	m map[bgKey]bgEntry
+}
+
+func resetBackdropCache() {
+	bgCache.Lock()
+	bgCache.m = map[bgKey]bgEntry{}
+	bgCache.Unlock()
 }
 
 // backdropCanvas renders (or reuses) the static sky at a capped resolution.
@@ -41,12 +56,16 @@ func backdropCanvas(W, H int, L Rect, now time.Time) *Canvas {
 	w, h := max(1, int(float64(W)*s)), max(1, int(float64(H)*s))
 	bgCache.Lock()
 	defer bgCache.Unlock()
-	if bgCache.c != nil && bgCache.w == W && bgCache.h == H && now.Sub(bgCache.at) < 30*time.Minute && now.Sub(bgCache.at) >= 0 {
-		return bgCache.c
+	key := bgKey{W, H, L}
+	if e, ok := bgCache.m[key]; ok && now.Sub(e.at) < 30*time.Minute && now.Sub(e.at) >= 0 {
+		return e.c
+	}
+	if len(bgCache.m) >= 4 { // screen resolutions change rarely
+		clear(bgCache.m)
 	}
 	sl := Rect{L.X * s, L.Y * s, L.W * s, L.H * s}
 	c := NewBackdrop(w, h, sl, now).bg
-	bgCache.w, bgCache.h, bgCache.at, bgCache.c = W, H, now, c
+	bgCache.m[key] = bgEntry{now, c}
 	return c
 }
 
@@ -90,14 +109,14 @@ func butterflyCanvas(n int) *Canvas {
 	for _, side := range []float64{1, -1} {
 		up := ell(64+side*27, 46, 30, 19, side*-0.55)
 		lo := ell(64+side*19, 80, 18, 14, side*0.6)
-		wing(up, RGB{235, 250, 255}, RGB{40, 150, 255})
-		wing(lo, RGB{220, 245, 255}, RGB{30, 120, 235})
+		wing(up, tint(RGB{235, 250, 255}), tint(RGB{40, 150, 255}))
+		wing(lo, tint(RGB{220, 245, 255}), tint(RGB{30, 120, 235}))
 		for i := range up {
 			a, b := up[i], up[(i+1)%len(up)]
 			c.Line(a, b, 1.3*s, colWhite, 0.9)
 		}
 		// wing spots
-		c.FillSolid(ell(64+side*40, 40, 5, 4, 0), RGB{10, 40, 120}, 0.55)
+		c.FillSolid(ell(64+side*40, 40, 5, 4, 0), tint(RGB{10, 40, 120}), 0.55)
 	}
 	c.FillSolid(ell(64, 62, 3.2, 20, 0), colWhite, 1)
 	c.Line(Vec{63 * s, 43 * s}, Vec{54 * s, 26 * s}, 1.2*s, colWhite, 0.9)
@@ -112,7 +131,7 @@ func newAssets(r Renderer, tr TextRenderer, info Info) *Assets {
 	a.glow = a.own(glowCanvas(64))
 	a.fly = a.own(butterflyCanvas(128))
 	mc := NewCanvas(96, 96)
-	drawMoon(mc, 48, 48, 44, moonPhase(info.Now), 1, false)
+	drawMoon(mc, 48, 48, 44, cfg.phase(info.Now), 1, false)
 	a.moon = a.own(mc)
 	return a
 }
@@ -204,6 +223,7 @@ func (s *stage) water(t float64) {
 	}
 	// moon reflection
 	if s.bd.illum > 0.03 {
+		shine := tint(RGB{225, 238, 255})
 		for k := 0; k < 30; k++ {
 			f := (float64(k) + 0.5) / 30
 			y := hz + 2 + (bottom-hz)*math.Pow(f, 1.5)
@@ -211,12 +231,15 @@ func (s *stage) water(t float64) {
 			cx := s.bd.mx + math.Sin(t*1.7+float64(k)*0.9)*s.bd.mr*0.15
 			in := 0.45 * (1 - 0.5*f) * s.bd.illum * (0.5 + 0.5*math.Sin(t*3.5+float64(k)*1.3))
 			th := math.Max(1, 0.35*u*(0.4+f))
-			s.p.Poly([]Vec{{cx - hw, y}, {cx + hw, y}, {cx + hw*0.9, y + th}, {cx - hw*0.9, y + th}}, light(RGB{225, 238, 255}, in))
+			s.p.Poly([]Vec{{cx - hw, y}, {cx + hw, y}, {cx + hw*0.9, y + th}, {cx - hw*0.9, y + th}}, light(shine, in))
 		}
 	}
 }
 
 func (s *stage) motes(t float64) {
+	if !cfg.Motes {
+		return
+	}
 	u := s.u
 	for i := 0; i < 40; i++ {
 		fi := float64(i)
@@ -233,7 +256,7 @@ func (s *stage) moonPulse(k float64) {
 		return
 	}
 	r := s.bd.mr * (3 + 1.5*k)
-	s.p.Sprite(s.as.glow, s.bd.mx, s.bd.my, r*2, r*2, 0, light(RGB{120, 190, 255}, 0.5*k*(0.3+0.7*s.bd.illum)))
+	s.p.Sprite(s.as.glow, s.bd.mx, s.bd.my, r*2, r*2, 0, light(tint(RGB{120, 190, 255}), 0.5*k*(0.3+0.7*s.bd.illum)))
 }
 
 // text draws a string with origin (x,y) at its top-left.
@@ -252,7 +275,7 @@ func (s *stage) textScaled(g *Glyph, x, y, scale float64, col Col) {
 }
 
 func (s *stage) ghost(t float64) {
-	g := s.as.text("MEMENTO MORI", int(26*s.u))
+	g := s.as.text(cfg.ghost(), int(26*s.u))
 	x := s.L.X + s.L.W*0.95 - float64(g.M.TW) - t*6*s.u
 	s.text(g, x, s.L.Y+30*s.u, solid(colCyan, 0.05*easeOut(t/0.8)))
 }
@@ -265,6 +288,15 @@ func (s *stage) headline(t float64, title, sub string) {
 	u := s.u
 	px := int(12 * u)
 	baseX, baseY := s.L.X+7*u, s.L.Y+47*u
+	full := 0.0
+	for _, ch := range title {
+		full += float64(s.as.text(string(ch), px).M.TW)
+	}
+	if room := s.L.W - 18*u; full > room { // long custom titles
+		small := int(float64(px) * room / full)
+		baseY += float64(px-small) * 0.9
+		px = small
+	}
 	x := baseX
 	for i, ch := range []rune(title) {
 		g := s.as.text(string(ch), px)
@@ -305,7 +337,7 @@ func (s *stage) headline(t float64, title, sub string) {
 
 // date: P3-style calendar box, top-right.
 func (s *stage) date(t float64) {
-	if t <= 0 {
+	if t <= 0 || !cfg.Calendar {
 		return
 	}
 	a := easeOut(t / 0.55)
@@ -314,7 +346,7 @@ func (s *stage) date(t float64) {
 	now := s.info.Now
 	gDate := s.as.text(fmt.Sprintf("%d/%d", int(now.Month()), now.Day()), int(10*u))
 	gDay := s.as.text(strings.ToUpper(now.Weekday().String()[:3]), int(4.6*u))
-	tod := timeOfDay(now) + "   " + now.Format("15:04")
+	tod := timeOfDay(now) + "   " + cfg.clock(now)
 	if s.noClock {
 		tod = timeOfDay(now)
 	}
@@ -376,7 +408,8 @@ func (s *LoginScene) Release() { s.as.Release() }
 
 func (s *LoginScene) makeShards() {
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-	cols, rows := 11, 7
+	grids := [3][2]int{{7, 4}, {11, 7}, {16, 10}}
+	cols, rows := grids[cfg.Shards][0], grids[cfg.Shards][1]
 	cw, ch := s.W/float64(cols), s.H/float64(rows)
 	grid := make([]Vec, (cols+1)*(rows+1))
 	for j := 0; j <= rows; j++ {
@@ -446,10 +479,7 @@ func (s *LoginScene) title() (string, string) {
 	if u := strings.ToUpper(s.info.User); u != "" {
 		sub = "// " + u
 	}
-	if s.info.Now.Hour() == 0 {
-		return "THE DARK HOUR", sub
-	}
-	return "WELCOME BACK", sub
+	return cfg.title(cfg.LoginTitle, defLoginTitle, s.info.Now), sub
 }
 
 func (s *LoginScene) composeSource(t float64) {
@@ -477,6 +507,9 @@ func (s *LoginScene) flyPos(t float64) Vec {
 }
 
 func (s *LoginScene) butterfly(t float64) {
+	if !cfg.Butterfly {
+		return
+	}
 	u := s.u
 	// sparkle trail: particle k born at k*dt along the path
 	const dt = 0.012
@@ -519,7 +552,7 @@ func (s *LoginScene) Render(t float64) bool {
 	r := s.r
 	if t < loginShatter {
 		s.p.Off = Vec{}
-		if t >= loginImpact {
+		if t >= loginImpact && cfg.Flashes {
 			e := 1 - (t-loginImpact)/0.35
 			amp := 0.9 * s.u * e
 			s.p.Off = Vec{(hash(t*977) - 0.5) * 2 * amp, (hash(t*631) - 0.5) * 2 * amp}
@@ -563,6 +596,9 @@ func (s *LoginScene) cracks(tc float64) {
 			s.p.Line(a, b, lw*3, light(colCyan, 0.35*k))
 			s.p.Line(a, b, lw, solid(colWhite, 0.9))
 		}
+	}
+	if !cfg.Flashes {
+		return
 	}
 	// impact glow
 	g := clamp01(1 - tc/0.3)
@@ -613,7 +649,7 @@ func (s *LoginScene) shatter(ts float64) bool {
 		}
 	}
 	// flash, rays, shockwave
-	if ts < 0.6 {
+	if ts < 0.6 && cfg.Flashes {
 		e := ts / 0.6
 		fl := clamp01(1 - ts/0.25)
 		s.p.Sprite(s.as.glow, s.impact.X, s.impact.Y, (30+150*e)*u, (30+150*e)*u, 0, light(colWhite, 1.1*fl))
@@ -713,17 +749,14 @@ func (s *LockScene) Render(t float64) bool {
 		s.p.Flush()
 		return false
 	}
-	title := "SEE YOU LATER"
-	if s.info.Now.Hour() == 0 {
-		title = "THE DARK HOUR"
-	}
+	title := cfg.title(cfg.LockTitle, defLockTitle, s.info.Now)
 	dots := strings.Repeat(".", int(t*6)%4)
 	s.backdrop()
 	s.moonPulse(clamp01((t - 1.1) / 0.4))
 	s.water(t)
 	s.motes(t)
 	s.ghost(t - 0.6)
-	if f := clamp01(1 - (t-settle)/0.2); f > 0 {
+	if f := clamp01(1 - (t-settle)/0.2); f > 0 && cfg.Flashes {
 		s.p.Image(nil, 0, 0, W, H, light(colPale, 0.35*f))
 	}
 	s.headline(t-0.82, title, "// LOCKING"+dots)

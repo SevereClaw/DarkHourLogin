@@ -22,8 +22,8 @@ type pilText struct{ cache map[string]*Mask }
 const pilScript = `
 import sys
 from PIL import Image, ImageDraw, ImageFont
-s, px = sys.argv[1], int(sys.argv[2])
-f = ImageFont.truetype("/usr/share/fonts/truetype/freefont/FreeSansBoldOblique.ttf", px)
+s, px, face = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+f = ImageFont.truetype(face, px)
 l, t, r, b = f.getbbox(s)
 pad = 2
 w, h = r + pad*2 + px//2, int(px*1.25) + pad*2
@@ -34,11 +34,18 @@ sys.stdout.buffer.write(im.tobytes())
 `
 
 func (p *pilText) Mask(s string, px int, italic bool) *Mask {
-	key := s + "|" + strconv.Itoa(px)
+	if px < 4 {
+		px = 4
+	}
+	face := "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
+	if italic {
+		face = "/usr/share/fonts/truetype/freefont/FreeSansBoldOblique.ttf"
+	}
+	key := s + "|" + strconv.Itoa(px) + "|" + strconv.FormatBool(italic)
 	if m, ok := p.cache[key]; ok {
 		return m
 	}
-	out, err := exec.Command("python3", "-c", pilScript, s, strconv.Itoa(px)).Output()
+	out, err := exec.Command("python3", "-c", pilScript, s, strconv.Itoa(px), face).Output()
 	if err != nil {
 		panic(err)
 	}
@@ -129,6 +136,10 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 3 && os.Args[3] == "launcher" {
+		launcherPreview(tr, dir)
+		return
+	}
 	var total time.Duration
 	lock := NewLockScene(r, tr, info)
 	for t := 0.0; ; t += 1 / fps {
@@ -161,11 +172,58 @@ func main() {
 	}
 	fmt.Println("frames", n, "avg soft ms", total.Milliseconds()/int64(n))
 	// soundtrack aligned with frames
-	lt, gt := lockTrack(), loginTrack()
+	lt, gt := lockTrack(1), loginTrack(1)
 	mix := newTrack(float64(n)/fps + 1)
 	mix.add(0, lt, 1)
 	mix.add(float64(lockFrames)/fps, gt, 1)
 	os.WriteFile(filepath.Join(dir, "audio.wav"), wav(mix, 0.85), 0o644)
 	os.WriteFile(filepath.Join(dir, "lock.wav"), wav(lt, 0.85), 0o644)
 	os.WriteFile(filepath.Join(dir, "login.wav"), wav(gt, 0.85), 0o644)
+}
+
+// demoHost stands in for Windows when the launcher is drawn on Linux.
+type demoHost struct{ autostart, saver, muted, update, cpu bool }
+
+func (h *demoHost) Save()                                    {}
+func (h *demoHost) Autostart() bool                          { return h.autostart }
+func (h *demoHost) SetAutostart(on bool)                     { h.autostart = on }
+func (h *demoHost) Saver() bool                              { return h.saver }
+func (h *demoHost) SetSaver(on bool)                         { h.saver = on }
+func (h *demoHost) SaverMinutes() int                        { return 10 }
+func (h *demoHost) SetSaverMinutes(int)                      {}
+func (h *demoHost) Muted() bool                              { return h.muted }
+func (h *demoHost) SetMuted(on bool)                         { h.muted = on }
+func (h *demoHost) AutoUpdate() bool                         { return h.update }
+func (h *demoHost) SetAutoUpdate(on bool)                    { h.update = on }
+func (h *demoHost) ForceCPU() bool                           { return h.cpu }
+func (h *demoHost) SetForceCPU(on bool)                      { h.cpu = on }
+func (h *demoHost) PlayLogin()                               {}
+func (h *demoHost) PlayLock()                                {}
+func (h *demoHost) PlaySaver()                               {}
+func (h *demoHost) SaveWallpaper()                           {}
+func (h *demoHost) CheckUpdate()                             {}
+func (h *demoHost) UserName() string                         { return "Makoto" }
+func (h *demoHost) CaptureHotkey(bool)                       {}
+func (h *demoHost) HotkeyOK() bool                           { return true }
+func (h *demoHost) EditText(Rect, int, string, func(string)) {}
+func (h *demoHost) EndEdit()                                 {}
+
+// launcherPreview saves a picture of every launcher page.
+func launcherPreview(tr TextRenderer, dir string) {
+	c := NewCanvas(launcherW, launcherH)
+	desk := make([]uint32, len(c.Pix))
+	l := NewLauncher(&demoHost{autostart: true, saver: true, update: true}, tr)
+	l.Resize(c, 1)
+	for i := range pageNames {
+		applySettings(defaultSettings())
+		if i > 0 {
+			applySettings(Settings{Hue: themes[i].hue, Sat: themes[i].sat, Calendar: true, Speed: 100, Shards: 1, Butterfly: true, Motes: true,
+				IdleClock: true, Volume: 80, HotMod: 3, HotKey: 'L', LoginTitle: "С возвращением, командир"})
+			l.bg = nil
+		}
+		l.setPage(i)
+		l.pv.since = time.Now().Add(-1200 * time.Millisecond)
+		l.Frame()
+		save(c, desk, filepath.Join(dir, fmt.Sprintf("launcher%d.png", i)))
+	}
 }

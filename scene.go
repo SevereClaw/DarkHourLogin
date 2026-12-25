@@ -6,13 +6,6 @@ import (
 	"time"
 )
 
-var (
-	colWhite = RGB{240, 248, 255}
-	colCyan  = RGB{70, 200, 255}
-	colDeep  = RGB{4, 16, 58}
-	colPale  = RGB{150, 210, 255}
-)
-
 type Info struct {
 	Now    time.Time
 	User   string
@@ -68,8 +61,9 @@ func drawMoon(c *Canvas, cx, cy, r, phase, alpha float64, glow bool) {
 	x0, x1 := max(0, int(cx-gr-1)), min(c.W-1, int(cx+gr+1))
 	y0, y1 := max(0, int(cy-gr-1)), min(c.H-1, int(cy+gr+1))
 	cosP := math.Cos(2 * math.Pi * phase)
-	litC := RGB{235, 243, 255}
-	darkC := RGB{16, 34, 82}
+	litC := tint(RGB{235, 243, 255})
+	darkC := tint(RGB{16, 34, 82})
+	glowC := tint(RGB{110, 180, 255})
 	for y := y0; y <= y1; y++ {
 		dy := float64(y) + 0.5 - cy
 		for x := x0; x <= x1; x++ {
@@ -79,7 +73,7 @@ func drawMoon(c *Canvas, cx, cy, r, phase, alpha float64, glow bool) {
 			if glow && d < gr {
 				g := 1 - d/gr
 				a := 0.38 * g * g * (0.25 + 0.75*illum) * alpha
-				c.Pix[idx] = over(c.Pix[idx], pm(RGB{110, 180, 255}, a))
+				c.Pix[idx] = over(c.Pix[idx], pm(glowC, a))
 			}
 			if d > r+1 {
 				continue
@@ -118,7 +112,7 @@ type Backdrop struct {
 func backdropGeom(L Rect, now time.Time) *Backdrop {
 	b := &Backdrop{L: L}
 	b.horizon = L.Y + L.H*0.70
-	b.phase = moonPhase(now)
+	b.phase = cfg.phase(now)
 	b.illum = (1 - math.Cos(2*math.Pi*b.phase)) / 2
 	b.mx, b.my, b.mr = L.X+L.W*0.70, L.Y+L.H*0.37, L.H*0.12
 	return b
@@ -128,15 +122,17 @@ func NewBackdrop(w, h int, L Rect, now time.Time) *Backdrop {
 	b := backdropGeom(L, now)
 	b.bg = NewCanvas(w, h)
 	c := b.bg
+	skyTop, skyLow := tint(RGB{2, 6, 24}), tint(RGB{16, 52, 135})
+	seaTop, seaLow := tint(RGB{10, 44, 112}), tint(RGB{2, 9, 34})
 	for y := 0; y < h; y++ {
 		fy := float64(y)
 		var col RGB
 		if fy < b.horizon {
 			f := clamp01((fy - L.Y) / (b.horizon - L.Y))
-			col = lerpRGB(RGB{2, 6, 24}, RGB{16, 52, 135}, f*f)
+			col = lerpRGB(skyTop, skyLow, f*f)
 		} else {
 			f := clamp01((fy - b.horizon) / (L.Y + L.H - b.horizon))
-			col = lerpRGB(RGB{10, 44, 112}, RGB{2, 9, 34}, math.Sqrt(f))
+			col = lerpRGB(seaTop, seaLow, math.Sqrt(f))
 		}
 		p := pm(col, 1)
 		row := c.Pix[y*w : (y+1)*w]

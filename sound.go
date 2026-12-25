@@ -23,6 +23,17 @@ func (t track) add(at float64, s []float64, gain float64) {
 	}
 }
 
+// score places sounds at scene times, following the animation speed.
+type score struct {
+	track
+	speed float64
+}
+
+// newScore: sec is when the last sound starts, tail how long it rings.
+func newScore(sec, tail, speed float64) score { return score{newTrack(sec/speed + tail), speed} }
+
+func (s score) add(at float64, snd []float64, gain float64) { s.track.add(at/s.speed, snd, gain) }
+
 func n(sec float64) int { return int(sec * sampleRate) }
 
 // biquad band/high/low pass (RBJ)
@@ -185,11 +196,11 @@ func reverb(x track, mix float64) track {
 	return out
 }
 
-func lockTrack() track {
+func lockTrack(speed float64) track {
 	rng := rand.New(rand.NewSource(1))
-	t := newTrack(2.8)
+	t := newScore(1.0, 1.8, speed)
 	for i := 0; i < 9; i++ {
-		t.add(float64(i)*0.05, whoosh(rng, 0.42, 3500, 500), 0.32)
+		t.add(float64(i)*0.05, whoosh(rng, 0.42/speed, 3500, 500), 0.32)
 	}
 	t.add(0.5, thump(0.5, 140, 45), 0.55)
 	t.add(0.78, noiseBurst(rng, 0.25, 6000, 25), 0.15)
@@ -199,20 +210,20 @@ func lockTrack() track {
 	t.add(0.82, shing(1.4, 1480), 0.3)
 	t.add(0.82, thump(0.6, 110, 40), 0.6)
 	t.add(1.0, pad(1.8, 0.4, 0.8, 55, 82.41, 110, 164.8), 0.35)
-	return reverb(t, 0.28)
+	return reverb(t.track, 0.28)
 }
 
-func loginTrack() track {
+func loginTrack(speed float64) track {
 	rng := rand.New(rand.NewSource(2))
-	t := newTrack(3.6)
-	t.add(0, pad(1.5, 0.5, 0.25, 220, 261.63, 329.63, 493.88), 0.22)
-	t.add(0, pad(1.5, 0.8, 0.25, 1760, 2637), 0.05)
+	t := newScore(1.6, 2.0, speed)
+	t.add(0, pad(1.5/speed, 0.5/speed, 0.25, 220, 261.63, 329.63, 493.88), 0.22)
+	t.add(0, pad(1.5/speed, 0.8/speed, 0.25, 1760, 2637), 0.05)
 	t.add(0.15, bell(2.2, 880), 0.22)
 	for i := 0; i < 40; i++ { // butterfly sparkles
 		at := 0.1 + rng.Float64()*1.2
 		t.add(at, ping(3000+rng.Float64()*5000, 0.08+rng.Float64()*0.1), 0.05)
 	}
-	t.add(0.85, whoosh(rng, 0.55, 400, 5000), 0.3) // rising tension
+	t.add(0.85, whoosh(rng, 0.55/speed, 400, 5000), 0.3) // rising tension
 	t.add(1.35, noiseBurst(rng, 0.05, 2500, 120), 0.6)
 	for i := 0; i < 25; i++ { // crackle
 		t.add(1.35+rng.Float64()*0.15, noiseBurst(rng, 0.01, 4000, 400), 0.25)
@@ -225,7 +236,7 @@ func loginTrack() track {
 		t.add(at, ping(2500+rng.Float64()*7000, 0.05+rng.Float64()*0.2), 0.09*(1-(at-1.5)/1.6))
 	}
 	t.add(1.6, pad(1.9, 0.6, 1.0, 440, 659.25, 987.77), 0.08)
-	return reverb(t, 0.3)
+	return reverb(t.track, 0.3)
 }
 
 // wav encodes a mono 16-bit WAV normalized to peak.

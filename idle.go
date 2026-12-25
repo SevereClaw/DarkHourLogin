@@ -32,11 +32,17 @@ func (s *IdleScene) Render(t float64) bool {
 	s.water(t)
 	s.motes(t)
 	s.drift(t)
-	s.butterfly(math.Mod(t+idleFly-5, idleFly))
+	if cfg.Butterfly {
+		s.butterfly(math.Mod(t+idleFly-5, idleFly))
+	}
 	s.date(t)
-	s.bigClock(t, now)
-	s.hint(t)
-	if f := clamp01(1 - t/0.5); f > 0 { // intro flash
+	if cfg.IdleClock {
+		s.bigClock(t, now)
+	}
+	if cfg.IdleHint {
+		s.hint(t)
+	}
+	if f := clamp01(1 - t/0.5); f > 0 && cfg.Flashes { // intro flash
 		s.p.Image(nil, 0, 0, s.W, s.H, light(colPale, 0.35*f))
 	}
 	s.p.Flush()
@@ -45,7 +51,7 @@ func (s *IdleScene) Render(t float64) bool {
 
 // drift: the faint "MEMENTO MORI" ghost text slides across forever.
 func (s *IdleScene) drift(t float64) {
-	g := s.as.text("MEMENTO MORI", int(26*s.u))
+	g := s.as.text(cfg.ghost(), int(26*s.u))
 	span := s.L.W + float64(g.M.TW)
 	x := s.L.X + s.L.W - math.Mod(t*3*s.u, span)
 	s.text(g, x, s.L.Y+30*s.u, solid(colCyan, 0.05))
@@ -56,7 +62,7 @@ func (s *IdleScene) bigClock(t float64, now time.Time) {
 	u := s.u
 	a := easeOut(t / 0.6)
 	px := int(20 * u)
-	str := now.Format("15:04")
+	str := cfg.clock(now)
 	x := s.L.X + 7*u - (1-a)*20*u
 	y := s.L.Y + s.L.H - 36*u
 	colon := 0.35 + 0.65*(0.5+0.5*math.Cos(t*math.Pi)) // 1 s blink

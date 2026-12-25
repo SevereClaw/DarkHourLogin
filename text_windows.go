@@ -11,7 +11,10 @@ type gdiText struct{ cache map[string]*Mask }
 
 func newGDIText() *gdiText { return &gdiText{cache: map[string]*Mask{}} }
 
-var fontFaces = []string{"Segoe UI Black", "Arial Black", "Arial"}
+const (
+	sceneFont = "Segoe UI Black"
+	uiFont    = "Segoe UI Semibold" // upright text in the launcher
+)
 
 func (g *gdiText) Mask(s string, px int, italic bool) *Mask {
 	key := s + "|" + strconv.Itoa(px) + "|" + strconv.FormatBool(italic)
@@ -21,14 +24,14 @@ func (g *gdiText) Mask(s string, px int, italic bool) *Mask {
 	if px < 4 {
 		px = 4
 	}
-	it := uintptr(0)
+	it, weight, face := uintptr(0), uintptr(600), uiFont
 	if italic {
-		it = 1
+		it, weight, face = 1, 900, sceneFont
 	}
 	dc := call(pCreateCompatibleDC, 0)
 	defer call(pDeleteDC, dc)
-	font := call(pCreateFontW, uintptr(-px), 0, 0, 0, 900, it, 0, 0,
-		1 /*DEFAULT_CHARSET*/, 0, 0, 4 /*ANTIALIASED_QUALITY*/, 0, uintptr(unsafe.Pointer(u16(fontFaces[0]))))
+	font := call(pCreateFontW, uintptr(-px), 0, 0, 0, weight, it, 0, 0,
+		1 /*DEFAULT_CHARSET*/, 0, 0, 4 /*ANTIALIASED_QUALITY*/, 0, uintptr(unsafe.Pointer(u16(face))))
 	defer call(pDeleteObject, font)
 	oldFont := call(pSelectObject, dc, font)
 	defer call(pSelectObject, dc, oldFont)
