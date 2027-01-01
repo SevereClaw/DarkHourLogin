@@ -33,10 +33,6 @@ var (
 	pLockWorkStation           = user32.NewProc("LockWorkStation")
 	pSetForegroundWindow       = user32.NewProc("SetForegroundWindow")
 	pLoadCursorW               = user32.NewProc("LoadCursorW")
-	pCreatePopupMenu           = user32.NewProc("CreatePopupMenu")
-	pAppendMenuW               = user32.NewProc("AppendMenuW")
-	pTrackPopupMenu            = user32.NewProc("TrackPopupMenu")
-	pDestroyMenu               = user32.NewProc("DestroyMenu")
 	pGetCursorPos              = user32.NewProc("GetCursorPos")
 	pMessageBoxW               = user32.NewProc("MessageBoxW")
 	pSetProcessDPIAware        = user32.NewProc("SetProcessDPIAware")
@@ -86,7 +82,6 @@ const (
 	WS_EX_TOOLWINDOW     = 0x00000080
 	WM_DESTROY           = 0x0002
 	WM_CLOSE             = 0x0010
-	WM_NULL              = 0x0000
 	WM_QUIT              = 0x0012
 	WM_KEYDOWN           = 0x0100
 	WM_SYSKEYDOWN        = 0x0104
@@ -110,11 +105,6 @@ const (
 	ULW_ALPHA            = 2
 	AC_SRC_OVER          = 0
 	AC_SRC_ALPHA         = 1
-	MF_STRING            = 0
-	MF_SEPARATOR         = 0x800
-	MF_CHECKED           = 0x8
-	TPM_RETURNCMD        = 0x100
-	TPM_RIGHTBUTTON      = 0x2
 	NIM_ADD              = 0
 	NIM_MODIFY           = 1
 	NIM_DELETE           = 2

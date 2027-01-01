@@ -23,17 +23,6 @@ const (
 	wmOpen        = WM_APP + 2 // a second start of the exe: show the launcher
 	wmConfigured  = WM_APP + 5 // first-run setup finished
 	hotkeyLock    = 1
-	cmdDemoLogin  = 1
-	cmdDemoLock   = 2
-	cmdWallpaper  = 3
-	cmdAutostart  = 4
-	cmdExit       = 5
-	cmdSound      = 6
-	cmdCPU        = 7
-	cmdCheckUpd   = 8
-	cmdAutoUpd    = 9
-	cmdSaver      = 10
-	cmdSettings   = 11
 	frameInterval = time.Second / 60
 )
 
@@ -471,57 +460,8 @@ func (a *App) updateTip() {
 	}
 }
 
-func (a *App) showMenu() {
-	m := call(pCreatePopupMenu)
-	defer call(pDestroyMenu, m)
-	add := func(flags, id uintptr, text string) {
-		call(pAppendMenuW, m, flags, id, uintptr(unsafe.Pointer(u16(text))))
-	}
-	add(MF_STRING, cmdSettings, "Настройки…")
-	add(MF_SEPARATOR, 0, "")
-	add(MF_STRING, cmdDemoLogin, "Показать анимацию входа")
-	lock := "Заблокировать с анимацией"
-	if a.hotkeyOK {
-		lock += "\t" + hotkeyName(cfg.HotMod, cfg.HotKey)
-	}
-	add(MF_STRING, cmdDemoLock, lock)
-	add(MF_SEPARATOR, 0, "")
-	add(MF_STRING, cmdWallpaper, "Сделать обои для экрана блокировки…")
-	auto := uintptr(MF_STRING)
-	if autostartEnabled() {
-		auto |= MF_CHECKED
-	}
-	add(auto, cmdAutostart, "Запускать вместе с Windows")
-	sv := uintptr(MF_STRING)
-	if saverEnabled() {
-		sv |= MF_CHECKED
-	}
-	add(sv, cmdSaver, "Анимированный экран блокировки")
-	snd := uintptr(MF_STRING)
-	if !regHas(cfgKey, "Muted") {
-		snd |= MF_CHECKED
-	}
-	add(snd, cmdSound, "Звук")
-	cpu := uintptr(MF_STRING)
-	if regHas(cfgKey, "ForceCPU") {
-		cpu |= MF_CHECKED
-	}
-	add(cpu, cmdCPU, "Режим совместимости (без видеокарты)")
-	add(MF_SEPARATOR, 0, "")
-	add(MF_STRING|0x1 /*MF_GRAYED*/, 0, "Версия "+version)
-	add(MF_STRING, cmdCheckUpd, "Проверить обновления")
-	au := uintptr(MF_STRING)
-	if autoUpdateEnabled() {
-		au |= MF_CHECKED
-	}
-	add(au, cmdAutoUpd, "Автообновление")
-	add(MF_SEPARATOR, 0, "")
-	add(MF_STRING, cmdExit, "Выход")
-	var pt POINT
-	call(pGetCursorPos, uintptr(unsafe.Pointer(&pt)))
-	call(pSetForegroundWindow, a.hwnd)
-	cmd := call(pTrackPopupMenu, m, TPM_RETURNCMD|TPM_RIGHTBUTTON, uintptr(pt.X), uintptr(pt.Y), 0, a.hwnd, 0)
-	call(pPostMessageW, a.hwnd, WM_NULL, 0, 0)
+// menuCommand runs a choice from the tray menu.
+func (a *App) menuCommand(cmd int) {
 	defer launcher.refresh()
 	switch cmd {
 	case cmdSettings:
@@ -696,7 +636,7 @@ func mainProc(hwnd, msg, wp, lp uintptr) uintptr {
 	case wmTray:
 		switch uint32(lp) & 0xFFFF {
 		case WM_RBUTTONUP, WM_CONTEXTMENU:
-			app.showMenu()
+			trayMenu.show()
 		case WM_LBUTTONDBLCLK:
 			launcher.open()
 		}

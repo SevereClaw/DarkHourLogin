@@ -140,6 +140,17 @@ func main() {
 		launcherPreview(tr, dir)
 		return
 	}
+	if len(os.Args) > 3 && os.Args[3] == "menu" {
+		m := NewTrayMenu(&demoHost{autostart: true, saver: true, update: true}, tr)
+		for i, hot := range []int{2, 5} {
+			const k = 1.5
+			c := NewCanvas(menuW*k, int(m.h*k))
+			m.hot = hot
+			m.Draw(c, k)
+			save(c, fakeDesktop(c.W, c.H), filepath.Join(dir, fmt.Sprintf("menu%d.png", i)))
+		}
+		return
+	}
 	if len(os.Args) > 3 && os.Args[3] == "reveal" {
 		revealPreview(r, tr, info, out, desk, dir)
 		return
