@@ -516,6 +516,10 @@ func (s *LoginScene) flyPos(t float64) Vec {
 	return bez(s.start, Vec{L.X + L.W*0.25, L.Y + L.H*0.35}, Vec{L.X + L.W*0.72, L.Y + L.H*0.85}, s.impact, k)
 }
 
+// wingWidth is how wide the wings look at this phase of the beat. A plain
+// cosine: |cos| would bounce off the closed position with a jerk.
+func wingWidth(phase float64) float64 { return 0.65 + 0.35*math.Cos(phase) }
+
 func (s *LoginScene) butterfly(t float64) {
 	if !cfg.Butterfly {
 		return
@@ -541,9 +545,11 @@ func (s *LoginScene) butterfly(t float64) {
 		return
 	}
 	p := s.flyPos(t)
-	q := s.flyPos(t + 0.02)
-	ang := math.Atan2(q.Y-p.Y, q.X-p.X)
-	flap := math.Abs(math.Cos(t * 2 * math.Pi * 4.5))
+	// the path ends at the impact: keep the last direction there
+	td := math.Min(t, loginImpact-0.04)
+	from, to := s.flyPos(td), s.flyPos(td+0.02)
+	ang := math.Atan2(to.Y-from.Y, to.X-from.X)
+	flap := wingWidth(t * 2 * math.Pi * 4)
 	sz := 13 * u
 	fade := 1.0
 	if t > loginImpact {
@@ -555,7 +561,7 @@ func (s *LoginScene) butterfly(t float64) {
 	s.p.Sprite(s.as.glow, p.X, p.Y, sz*3, sz*3, 0, light(colCyan, 0.8*glowK*fade))
 	s.p.Sprite(s.as.glow, p.X, p.Y, sz*1.2, sz*1.2, 0, light(colWhite, 0.5*glowK*fade))
 	rot := (ang + math.Pi/2) * 0.35
-	s.p.Sprite(s.as.fly, p.X, p.Y, sz*(0.25+0.75*flap), sz, rot, Col{1, 1, 1, 1}.mul(fade))
+	s.p.Sprite(s.as.fly, p.X, p.Y, sz*flap, sz, rot, Col{1, 1, 1, 1}.mul(fade))
 }
 
 func (s *LoginScene) Render(t float64) bool {

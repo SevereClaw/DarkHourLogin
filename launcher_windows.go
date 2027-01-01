@@ -464,10 +464,19 @@ func (w *LauncherWindow) SaverMinutes() int {
 	if s <= 0 {
 		s = 600
 	}
+	if s >= saverNeverSec {
+		return saverNever
+	}
 	return min(max((s+30)/60, 1), 60)
 }
 
-func (w *LauncherWindow) SetSaverMinutes(m int) { setSaverTimeout(m * 60) }
+func (w *LauncherWindow) SetSaverMinutes(m int) {
+	if m >= saverNever {
+		setSaverTimeout(saverNeverSec)
+		return
+	}
+	setSaverTimeout(m * 60)
+}
 
 func setFlag(name string, on bool) {
 	if on {

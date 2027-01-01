@@ -101,3 +101,37 @@ func TestHotkeyCapture(t *testing.T) {
 		}
 	}
 }
+
+type saverHost struct {
+	stubHost
+	minutes int
+}
+
+func (h *saverHost) Saver() bool           { return true }
+func (h *saverHost) SaverMinutes() int     { return h.minutes }
+func (h *saverHost) SetSaverMinutes(m int) { h.minutes = m }
+
+func TestSaverSliderReachesNever(t *testing.T) {
+	h := &saverHost{minutes: 10}
+	l := NewLauncher(h, nil)
+	l.k = 1
+	l.setPage(pgLock)
+	for i, w := range l.ws {
+		if w.kind != wSlider {
+			continue
+		}
+		l.drag = i
+		b := sliderBox(w)
+		l.dragTo(b.X + b.W)
+		if h.minutes != saverNever {
+			t.Errorf("right end: %d", h.minutes)
+		}
+		l.focus = i
+		l.Key(keyLeft)
+		if h.minutes != 60 {
+			t.Errorf("one step back: %d", h.minutes)
+		}
+		return
+	}
+	t.Fatal("no slider")
+}

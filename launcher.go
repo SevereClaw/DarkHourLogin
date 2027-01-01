@@ -20,7 +20,7 @@ type Host interface {
 	SetAutostart(on bool)
 	Saver() bool
 	SetSaver(on bool)
-	SaverMinutes() int
+	SaverMinutes() int // saverNever = doesn't start by itself
 	SetSaverMinutes(m int)
 	Muted() bool
 	SetMuted(on bool)
@@ -52,6 +52,9 @@ const (
 	launcherH = 620
 )
 
+// saverNever is the slider position past 60 minutes: no start after idle.
+const saverNever = 61
+
 type widgetKind int
 
 const (
@@ -82,6 +85,7 @@ type widget struct {
 	min, max int
 	step     int
 	unit     string
+	last     string // shown instead of the number at max
 	opts     []string
 
 	text        func() string
@@ -333,7 +337,7 @@ func (l *Launcher) setPage(p int) {
 	case pgLock:
 		l.pv.place(Rect{pvX, topY, pvW, pvW * 9 / 16}, pvIdle)
 		system("Анимированный экран блокировки", "Живое небо вместо обычной заставки", h.Saver, h.SetSaver)
-		add(50, &widget{kind: wSlider, label: "Включать после простоя", min: 1, max: 60, step: 1, unit: " мин",
+		add(50, &widget{kind: wSlider, label: "Включать после простоя", min: 1, max: saverNever, step: 1, unit: " мин", last: "никогда",
 			enabled: h.Saver, val: h.SaverMinutes, set: func(v int) { h.SetSaverMinutes(v); l.dirty = true }})
 		flag("Большие часы", "", func(c *Settings) *bool { return &c.IdleClock })
 		add(60, &widget{kind: wSeg, label: "Формат времени", opts: []string{"24 часа", "12 часов"},
@@ -969,6 +973,9 @@ func (l *Launcher) drawWidget(w *widget, hot bool, i int) {
 	case wSlider:
 		l.label(w.label, r.X, r.Y+12, 15, r.W-80, false, colWhite, al)
 		v := strconv.Itoa(w.val()) + w.unit
+		if w.last != "" && w.val() == w.max {
+			v = w.last
+		}
 		l.label(v, r.X+r.W-l.width(v, 15, false), r.Y+12, 15, 0, false, colCyan, al)
 		b := sliderBox(w)
 		f := clamp01(float64(w.val()-w.min) / float64(w.max-w.min))

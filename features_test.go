@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -197,5 +198,44 @@ func TestThemeFollowsClock(t *testing.T) {
 	night, g3 := at(0)
 	if noon != baseHue || night != 140 || g1 != g2 || g3 == g2 {
 		t.Error(noon, night, g1, g2, g3)
+	}
+}
+
+// recorder keeps the vertices instead of drawing them.
+type recorder struct {
+	*SoftRenderer
+	vs []Vertex
+}
+
+func (r *recorder) Draw(_ Texture, vs []Vertex) { r.vs = append(r.vs, vs...) }
+
+// Sparks behind the idle butterfly must not jump between frames.
+func TestButterflyTrailIsSteady(t *testing.T) {
+	r := &recorder{SoftRenderer: NewSoftRenderer(NewCanvas(8, 8))}
+	s := &IdleScene{stage: &stage{r: r, as: &Assets{}, u: 7.2, L: Rect{0, 0, 1280, 720}}}
+	s.p = &Painter{r: r}
+	prev := map[int]Vec{}
+	matched := 0
+	for i := 0; i < 420; i++ {
+		at := 1 + float64(i)/60
+		r.vs = nil
+		s.butterfly(at)
+		s.p.Flush()
+		newest, cur := int(math.Floor(at/0.06)), map[int]Vec{}
+		for k := 0; k < len(r.vs)/6-2; k++ { // the last two are glow and body
+			a, b := r.vs[k*6], r.vs[k*6+2]
+			c := Vec{float64(a.X+b.X) / 2, float64(a.Y+b.Y) / 2}
+			if p, ok := prev[newest-k]; ok {
+				matched++
+				if d := math.Hypot(c.X-p.X, c.Y-p.Y); d > 2.5 {
+					t.Fatalf("t=%.2f: spark %d jumped %.1f px", at, newest-k, d)
+				}
+			}
+			cur[newest-k] = c
+		}
+		prev = cur
+	}
+	if matched == 0 {
+		t.Fatal("no sparks")
 	}
 }

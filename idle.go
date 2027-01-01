@@ -11,10 +11,11 @@ import (
 // a key, click or mouse move ends it (then Windows asks for the password).
 type IdleScene struct {
 	*stage
-	clock func() time.Time
-	gen   int // palette the stage was built with
-	power power
-	seen  time.Time // last battery check
+	clock  func() time.Time
+	gen    int // palette the stage was built with
+	power  power
+	seen   time.Time // last battery check
+	flying bool      // the butterfly is on screen: needs the full frame rate
 }
 
 func NewIdleScene(r Renderer, tr TextRenderer, info Info, clock func() time.Time) *IdleScene {
@@ -41,6 +42,7 @@ func (s *IdleScene) Render(t float64) bool {
 	s.water(t)
 	s.motes(t)
 	s.drift(t)
+	s.flying = false
 	if cfg.Butterfly {
 		s.butterfly(math.Mod(t+idleFly-5, idleFly))
 	}
@@ -112,6 +114,7 @@ func (s *IdleScene) butterfly(t float64) {
 	if t < 0 || t > dur {
 		return
 	}
+	s.flying = true
 	u, L := s.u, s.L
 	pos := func(t float64) Vec {
 		k := t / dur
@@ -120,23 +123,22 @@ func (s *IdleScene) butterfly(t float64) {
 			L.Y + L.H*(0.5-0.25*k) + math.Sin(k*math.Pi*3)*L.H*0.06,
 		}
 	}
-	for k := 0; k < 24; k++ { // sparkle trail
-		age := float64(k) * 0.06
-		if t-age < 0 {
-			break
-		}
-		p := pos(t - age)
-		fk := math.Floor((t-age)/0.06) + float64(k)
+	// sparkle trail: spark n is born at n*dt and keeps its own offset, so the
+	// trail stays in place behind the butterfly
+	const dt, life = 0.06, 1.44
+	for fk := math.Floor(t / dt); fk >= 0 && t-fk*dt < life; fk-- {
+		age := t - fk*dt
+		p := pos(fk * dt)
 		p.X += (hash(fk) - 0.5) * 2 * u
 		p.Y += (hash(fk+1)-0.5)*2*u + age*age*5*u
-		s.p.Sprite(s.as.glow, p.X, p.Y, 2.5*u, 2.5*u, 0, light(colPale, 0.6*(1-age/1.44)))
+		s.p.Sprite(s.as.glow, p.X, p.Y, 2.5*u, 2.5*u, 0, light(colPale, 0.6*(1-age/life)))
 	}
 	p, q := pos(t), pos(t+0.05)
 	ang := math.Atan2(q.Y-p.Y, q.X-p.X)
-	flap := math.Abs(math.Cos(t * 2 * math.Pi * 2.2))
+	flap := wingWidth(t * 2 * math.Pi * 1.8)
 	sz := 7 * u
 	s.p.Sprite(s.as.glow, p.X, p.Y, sz*3, sz*3, 0, light(colCyan, 0.55))
-	s.p.Sprite(s.as.fly, p.X, p.Y, sz*(0.25+0.75*flap), sz, (ang+math.Pi/2)*0.35, Col{1, 1, 1, 1})
+	s.p.Sprite(s.as.fly, p.X, p.Y, sz*flap, sz, (ang+math.Pi/2)*0.35, Col{1, 1, 1, 1})
 }
 
 type power struct {

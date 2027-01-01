@@ -140,6 +140,17 @@ func main() {
 		launcherPreview(tr, dir)
 		return
 	}
+	if len(os.Args) > 3 && os.Args[3] == "menu" {
+		m := NewTrayMenu(&demoHost{autostart: true, saver: true, update: true}, tr)
+		for i, hot := range []int{2, 5} {
+			const k = 1.5
+			c := NewCanvas(menuW*k, int(m.h*k))
+			m.hot = hot
+			m.Draw(c, k)
+			save(c, fakeDesktop(c.W, c.H), filepath.Join(dir, fmt.Sprintf("menu%d.png", i)))
+		}
+		return
+	}
 	if len(os.Args) > 3 && os.Args[3] == "reveal" {
 		revealPreview(r, tr, info, out, desk, dir)
 		return
@@ -186,15 +197,18 @@ func main() {
 }
 
 // demoHost stands in for Windows when the launcher is drawn on Linux.
-type demoHost struct{ autostart, saver, muted, update, cpu bool }
+type demoHost struct {
+	autostart, saver, muted, update, cpu bool
+	minutes                              int
+}
 
 func (h *demoHost) Save()                                    {}
 func (h *demoHost) Autostart() bool                          { return h.autostart }
 func (h *demoHost) SetAutostart(on bool)                     { h.autostart = on }
 func (h *demoHost) Saver() bool                              { return h.saver }
 func (h *demoHost) SetSaver(on bool)                         { h.saver = on }
-func (h *demoHost) SaverMinutes() int                        { return 10 }
-func (h *demoHost) SetSaverMinutes(int)                      {}
+func (h *demoHost) SaverMinutes() int                        { return h.minutes }
+func (h *demoHost) SetSaverMinutes(m int)                    { h.minutes = m }
 func (h *demoHost) Muted() bool                              { return h.muted }
 func (h *demoHost) SetMuted(on bool)                         { h.muted = on }
 func (h *demoHost) AutoUpdate() bool                         { return h.update }
@@ -223,7 +237,7 @@ func batteryState() power { return power{percent: 80, ok: true} }
 func launcherPreview(tr TextRenderer, dir string) {
 	c := NewCanvas(launcherW, launcherH)
 	desk := make([]uint32, len(c.Pix))
-	l := NewLauncher(&demoHost{autostart: true, saver: true, update: true}, tr)
+	l := NewLauncher(&demoHost{autostart: true, saver: true, update: true, minutes: 10}, tr)
 	l.Resize(c, 1)
 	for i := range pageNames {
 		l.setPage(i)
