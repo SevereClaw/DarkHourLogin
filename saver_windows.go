@@ -31,6 +31,11 @@ const (
 	SC_SCREENSAVE = 0xF140
 )
 
+// saverNeverSec stands for "never start after idle": 9999 minutes (a week),
+// the most the Windows dialog accepts. A zero timeout or an inactive saver
+// could also stop Ctrl+Alt+L from starting it.
+const saverNeverSec = 9999 * 60
+
 var saverValues = []string{"SCRNSAVE.EXE", "ScreenSaveActive", "ScreenSaverIsSecure", "ScreenSaveTimeOut"}
 
 func isSaverExe() bool {
@@ -83,6 +88,10 @@ func copySaver() error {
 }
 
 func applySaverSettings() {
+	// Windows keeps the timeout in memory, a registry write alone is not seen
+	if s, _ := strconv.Atoi(regGetString(desktopKey, "ScreenSaveTimeOut")); s > 0 {
+		call(pSystemParametersInfoW, 0x000F /*SPI_SETSCREENSAVETIMEOUT*/, uintptr(s), 0, 2 /*SPIF_SENDCHANGE*/)
+	}
 	call(pSystemParametersInfoW, 0x0011 /*SPI_SETSCREENSAVEACTIVE*/, 1, 0, 2 /*SPIF_SENDCHANGE*/)
 }
 

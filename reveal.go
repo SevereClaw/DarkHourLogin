@@ -54,7 +54,7 @@ func (s *LoginScene) swarm(ts float64) bool {
 			x:    c.X + dx/(d+1)*0.3*H*tau + side*math.Sin(tau*5+fi)*2.5*u,
 			y:    c.Y + dy/(d+1)*0.15*H*tau - (0.25+0.5*hash(fi+3))*H*tau*tau,
 			size: (5 + 8*hash(fi+5)) * u * easeOut(tau/0.25),
-			flap: 0.25 + 0.75*math.Abs(math.Cos(tau*(16+10*hash(fi+2))+fi)),
+			flap: wingWidth(tau*(16+10*hash(fi+2)) + fi),
 			rot:  side * (0.2 + 0.4*hash(fi+4)),
 			a:    clamp01((1 - k) * 2.2),
 		})

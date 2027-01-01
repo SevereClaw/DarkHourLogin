@@ -883,7 +883,7 @@ func messageLoop() {
 			}
 			app.tick()
 			iv := frameInterval
-			if app.saver {
+			if sc, ok := app.scene.(*IdleScene); ok && app.saver && !sc.flying {
 				iv = time.Second / 30 // runs for hours: keep the GPU cool
 			}
 			if d := iv - time.Since(frameStart); d > 0 && app.st == stPlaying {
